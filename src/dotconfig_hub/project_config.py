@@ -6,7 +6,8 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-from .utils import to_home_relative_str
+from .hub_config import HubConfig
+from .paths import to_home_relative_str
 
 
 class ProjectConfig:
@@ -88,11 +89,6 @@ class ProjectConfig:
             return expanded if expanded.exists() else None
         return None
 
-    @staticmethod
-    def _to_home_relative_str(path: Path) -> str:
-        """Convert path to home-relative string if possible (e.g. ~/projects/foo)."""
-        return to_home_relative_str(path)
-
     def set_templates_source(self, templates_dir: Path) -> None:
         """Set templates source directory.
 
@@ -100,7 +96,7 @@ class ProjectConfig:
             templates_dir: Path to templates directory
 
         """
-        self.config_data["templates_source"] = self._to_home_relative_str(templates_dir)
+        self.config_data["templates_source"] = to_home_relative_str(templates_dir)
 
     def get_active_environment_sets(self) -> List[str]:
         """Get list of active environment sets."""
@@ -174,19 +170,19 @@ class ProjectConfig:
         # Check if active environment sets are valid (requires templates config)
         if templates_config:
             try:
-                with open(templates_config, "r", encoding="utf-8") as f:
-                    templates_data = yaml.safe_load(f) or {}
-
-                available_sets = set(templates_data.get("environment_sets", {}).keys())
-                active_sets = set(self.get_active_environment_sets())
-                invalid_sets = active_sets - available_sets
-
+                hub = HubConfig.load(templates_config)
+            except Exception as e:
+                issues.append(f"Error reading templates config: {e}")
+            else:
+                invalid_sets = [
+                    name
+                    for name in self.get_active_environment_sets()
+                    if name not in hub.environment_sets
+                ]
                 if invalid_sets:
                     issues.append(
                         f"Invalid environment sets: {', '.join(invalid_sets)}"
                     )
-            except Exception as e:
-                issues.append(f"Error reading templates config: {e}")
 
         return issues
 
@@ -227,9 +223,7 @@ class ProjectConfig:
         global_config = self.global_config_data.copy()
 
         if templates_source is not None:
-            global_config["templates_source"] = self._to_home_relative_str(
-                templates_source
-            )
+            global_config["templates_source"] = to_home_relative_str(templates_source)
 
         if environment_sets is not None:
             global_config["active_environment_sets"] = environment_sets

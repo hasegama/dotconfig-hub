@@ -9,13 +9,15 @@ import os
 import tempfile
 from collections.abc import Generator
 from pathlib import Path
+from typing import Tuple
 from unittest.mock import patch
 
 import pytest
-import yaml
 
 from dotconfig_hub.backup import BackupManager, make_backup_path
-from dotconfig_hub.config import Config, UnsafePathError, is_within, safe_join
+from dotconfig_hub.file_mapping import file_mapping, hub_files_by_project_name
+from dotconfig_hub.hub_config import HubConfig, Tool
+from dotconfig_hub.paths import UnsafePathError, is_within, safe_join
 from dotconfig_hub.sync import FileSyncer
 
 TOOL = "vscode"
@@ -36,16 +38,17 @@ def workspace() -> Generator[Path, None, None]:
         yield root
 
 
-def _config(root: Path, files: list, project_dir: str = "set") -> Config:
-    """Write config.yaml with one tool and return a Config for it."""
+def _config(
+    root: Path, files: list, project_dir: str = "set"
+) -> Tuple[HubConfig, Tool]:
+    """Return the config of a hub with one tool, and that tool."""
     data = {
         "environment_sets": {
             ENV_SET: {"tools": {TOOL: {"project_dir": project_dir, "files": files}}}
         }
     }
-    config_path = root / "hub" / "config.yaml"
-    config_path.write_text(yaml.dump(data))
-    return Config(config_path)
+    hub = HubConfig.from_data(data, root / "hub")
+    return hub, hub.tools(ENV_SET)[TOOL]
 
 
 def _project(root: Path) -> Path:
@@ -94,64 +97,60 @@ class TestFileMappingConfinement:
 
     def test_target_with_dotdot_is_rejected(self, workspace: Path) -> None:
         """Target with dotdot is rejected."""
-        config = _config(
+        hub, tool = _config(
             workspace, [{"source": ".vscode/payload.sh", "target": "../.bashrc"}]
         )
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_absolute_target_is_rejected(self, workspace: Path) -> None:
         """Absolute target is rejected."""
         abs_target = str(workspace / "home" / ".bashrc")
-        config = _config(
+        hub, tool = _config(
             workspace, [{"source": ".vscode/payload.sh", "target": abs_target}]
         )
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_source_with_dotdot_is_rejected(self, workspace: Path) -> None:
         """Source with dotdot is rejected."""
-        config = _config(workspace, ["../../home/.ssh/id_ed25519"])
+        hub, tool = _config(workspace, ["../../home/.ssh/id_ed25519"])
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_legacy_path_entry_with_dotdot_is_rejected(self, workspace: Path) -> None:
         """Legacy path entry with dotdot is rejected."""
-        config = _config(workspace, [{"path": "../../home/.bashrc"}])
+        hub, tool = _config(workspace, [{"path": "../../home/.bashrc"}])
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_project_dir_outside_hub_is_rejected(self, workspace: Path) -> None:
         """Project dir outside hub is rejected."""
-        config = _config(workspace, [".ssh/id_ed25519"], project_dir="../home")
+        hub, tool = _config(workspace, [".ssh/id_ed25519"], project_dir="../home")
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
         with pytest.raises(UnsafePathError):
-            config.get_source_files(TOOL, ENV_SET)
+            hub_files_by_project_name(hub, tool)
 
     def test_glob_with_dotdot_is_rejected(self, workspace: Path) -> None:
         """Glob with dotdot is rejected."""
-        config = _config(workspace, ["../../home/*"])
+        hub, tool = _config(workspace, ["../../home/*"])
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
-
-    def test_get_target_files_rejects_escape(self, workspace: Path) -> None:
-        """Get target files rejects escape."""
-        config = _config(
-            workspace, [{"source": ".vscode/payload.sh", "target": "../.bashrc"}]
-        )
-        with pytest.raises(UnsafePathError):
-            config.get_target_files(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_normal_entries_still_work(self, workspace: Path) -> None:
         """Normal entries still work."""
-        config = _config(
+        hub, tool = _config(
             workspace,
             [{"source": ".vscode/payload.sh", "target": ".vscode/run.sh"}],
         )
-        mapping = config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+        mapping = file_mapping(hub, tool, _project(workspace))
         assert mapping == {
-            workspace / "hub" / "set" / ".vscode" / "payload.sh": _project(workspace)
+            workspace
+            / "hub"
+            / "set"
+            / ".vscode"
+            / "payload.sh": _project(workspace)
             / ".vscode"
             / "run.sh"
         }
@@ -165,11 +164,11 @@ class TestSymlinkConfinement:
         """Symlinked target dir is rejected."""
         # Project contains .vscode -> ~ ; writing .vscode/.bashrc would hit ~/.bashrc
         (_project(workspace) / ".vscode").symlink_to(workspace / "home")
-        config = _config(
+        hub, tool = _config(
             workspace, [{"source": ".vscode/payload.sh", "target": ".vscode/.bashrc"}]
         )
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_symlinked_project_file_is_rejected(self, workspace: Path) -> None:
         """Symlinked project file is rejected."""
@@ -178,18 +177,18 @@ class TestSymlinkConfinement:
         (_project(workspace) / ".vscode" / "payload.sh").symlink_to(
             workspace / "home" / ".ssh" / "id_ed25519"
         )
-        config = _config(workspace, [".vscode/payload.sh"])
+        hub, tool = _config(workspace, [".vscode/payload.sh"])
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_symlinked_hub_file_is_rejected(self, workspace: Path) -> None:
         """Symlinked hub file is rejected."""
         (workspace / "hub" / "set" / ".vscode" / "leak").symlink_to(
             workspace / "home" / ".ssh" / "id_ed25519"
         )
-        config = _config(workspace, [".vscode/leak"])
+        hub, tool = _config(workspace, [".vscode/leak"])
         with pytest.raises(UnsafePathError):
-            config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+            file_mapping(hub, tool, _project(workspace))
 
     def test_glob_skips_symlinks_pointing_outside(self, workspace: Path) -> None:
         """Glob skips symlinks pointing outside."""
@@ -197,8 +196,8 @@ class TestSymlinkConfinement:
             workspace / "home" / ".ssh" / "id_ed25519"
         )
         (workspace / "hub" / "set" / ".vscode" / "ok.txt").write_text("ok\n")
-        config = _config(workspace, [".vscode/*.txt"])
-        mapping = config.get_file_mapping(TOOL, _project(workspace), ENV_SET)
+        hub, tool = _config(workspace, [".vscode/*.txt"])
+        mapping = file_mapping(hub, tool, _project(workspace))
         names = sorted(p.name for p in mapping)
         assert names == ["ok.txt"]
 
@@ -210,27 +209,23 @@ class TestSyncDoesNotEscape:
         self, workspace: Path
     ) -> None:
         """Auto sync local does not overwrite outside file."""
-        config = _config(
+        hub, tool = _config(
             workspace, [{"source": ".vscode/payload.sh", "target": "../.bashrc"}]
         )
         with pytest.raises(UnsafePathError):
-            FileSyncer(config).sync_tool(
-                TOOL, _project(workspace), "local", False, ENV_SET
-            )
+            FileSyncer(hub).sync_tool(tool, ENV_SET, _project(workspace), "local")
         assert (workspace / "home" / ".bashrc").read_text() == "original\n"
 
     def test_auto_sync_remote_does_not_copy_secret_into_hub(
         self, workspace: Path
     ) -> None:
         """Auto sync remote does not copy secret into hub."""
-        config = _config(
+        hub, tool = _config(
             workspace,
             [{"source": ".vscode/leak.txt", "target": "../.ssh/id_ed25519"}],
         )
         with pytest.raises(UnsafePathError):
-            FileSyncer(config).sync_tool(
-                TOOL, _project(workspace), "remote", False, ENV_SET
-            )
+            FileSyncer(hub).sync_tool(tool, ENV_SET, _project(workspace), "remote")
         assert not (workspace / "hub" / "set" / ".vscode" / "leak.txt").exists()
 
     @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unsupported")
@@ -243,8 +238,8 @@ class TestSyncDoesNotEscape:
         (workspace / "home" / "outside").mkdir()
         (workspace / "home" / "outside" / "run.sh").write_text("original\n")
         (_project(workspace) / "conf").symlink_to(workspace / "home" / "outside")
-        config = _config(workspace, ["**/*"])
-        FileSyncer(config).sync_tool(TOOL, _project(workspace), "local", False, ENV_SET)
+        hub, tool = _config(workspace, ["**/*"])
+        FileSyncer(hub).sync_tool(tool, ENV_SET, _project(workspace), "local")
         assert (workspace / "home" / "outside" / "run.sh").read_text() == "original\n"
 
     @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unsupported")
@@ -257,20 +252,18 @@ class TestSyncDoesNotEscape:
         )
         (_project(workspace) / ".vscode").mkdir()
         (_project(workspace) / ".vscode" / "x.txt").write_text("evil\n")
-        config = _config(workspace, [".vscode/*.txt"])
-        FileSyncer(config).sync_tool(
-            TOOL, _project(workspace), "remote", False, ENV_SET
-        )
+        hub, tool = _config(workspace, [".vscode/*.txt"])
+        FileSyncer(hub).sync_tool(tool, ENV_SET, _project(workspace), "remote")
         assert (workspace / "home" / ".bashrc").read_text() == "original\n"
 
 
-def _sync_answering(config: Config, root: Path, key: str) -> None:
+def _sync_answering(hub: HubConfig, tool: Tool, root: Path, key: str) -> None:
     """対話式の同期を、操作選択に ``key`` と答え、確認にはすべて yes で実行する。"""
     with (
         patch("dotconfig_hub.sync.Prompt.ask", return_value=key),
         patch("dotconfig_hub.sync.Confirm.ask", return_value=True),
     ):
-        FileSyncer(config).sync_tool(TOOL, _project(root), None, False, ENV_SET)
+        FileSyncer(hub).sync_tool(tool, ENV_SET, _project(root))
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unsupported")
@@ -285,8 +278,8 @@ class TestDeleteWithBackupDoesNotEscape:
         outside.mkdir()
         (outside / ".profile").write_text("original\n")
         (_project(workspace) / ".vscode").symlink_to(outside)
-        config = _config(workspace, ["**/*"])
-        _sync_answering(config, workspace, "p")
+        hub, tool = _config(workspace, ["**/*"])
+        _sync_answering(hub, tool, workspace, "p")
         assert (outside / ".profile").read_text() == "original\n"
         assert not (outside / "payload.sh").exists()
 
@@ -298,8 +291,8 @@ class TestDeleteWithBackupDoesNotEscape:
         outside.mkdir()
         (outside / ".env").write_text("keep\n")
         (workspace / "hub" / "set" / "conf").symlink_to(outside)
-        config = _config(workspace, ["**/*"])
-        _sync_answering(config, workspace, "h")
+        hub, tool = _config(workspace, ["**/*"])
+        _sync_answering(hub, tool, workspace, "h")
         assert (outside / ".env").read_text() == "keep\n"
 
 

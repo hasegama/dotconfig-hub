@@ -1,283 +1,125 @@
-"""Tests for file rename rules (Issue #10).
+"""Hub 側とプロジェクト側で、ファイルの名前を変える項目（``target``）の動作。"""
 
-Covers:
-- _parse_file_entry: 3 formats + glob+rename validation
-- get_file_mapping: rename-aware source→target mapping
-- get_source_files_relative: target name used as key
-- get_target_files: target name used for project-side path
-- get_init_only_files: rename entries still recognized as init_only
-- Backward compatibility: existing formats still work
-"""
-
-import tempfile
-from collections.abc import Generator
 from pathlib import Path
 
 import pytest
 import yaml
+from click.testing import CliRunner
+from support import ENV_SET, single_tool, write_files
 
-from dotconfig_hub.config import Config, FileEntry
+from dotconfig_hub.cli import main
+from dotconfig_hub.file_mapping import file_mapping, hub_files_by_project_name
+from dotconfig_hub.sync import FileSyncer
 
-
-@pytest.fixture
-def temp_hub_dir() -> Generator[Path, None, None]:
-    """Create a temporary hub directory."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        yield Path(temp_dir)
-
-
-@pytest.fixture
-def temp_target_dir() -> Generator[Path, None, None]:
-    """Create a temporary target (project) directory."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        yield Path(temp_dir)
+RENAME = {"source": ".gitignore.hub", "target": ".gitignore"}
 
 
-def _write_config(hub_dir: Path, tool_name: str, files: list) -> Config:
-    """Create a Config with a given tool configuration."""
-    config_data = {
-        "environment_sets": {
-            "test_set": {
-                "description": "Test environment set",
-                "tools": {
-                    tool_name: {
-                        "project_dir": "",
-                        "files": files,
-                    }
-                },
-            }
+class TestFileMappingWithRename:
+    """file_mapping() は、Hub 側の名前とプロジェクト側の名前を対応させる。"""
+
+    def test_hub_file_maps_to_target_name(
+        self, hub_dir: Path, project_dir: Path
+    ) -> None:
+        """Hub 側のファイルは、プロジェクト側では ``target`` の名前になる。"""
+        write_files(hub_dir, {".gitignore.hub": "*.pyc\n"})
+        hub, tool = single_tool(hub_dir, [RENAME])
+
+        assert file_mapping(hub, tool, project_dir) == {
+            hub_dir / ".gitignore.hub": project_dir / ".gitignore"
         }
-    }
-    config_path = hub_dir / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump(config_data, f)
-    return Config(config_path)
 
-
-class TestParseFileEntry:
-    """Test _parse_file_entry with all supported formats."""
-
-    def test_string_format(self) -> None:
-        """Plain string returns FileEntry with no rename."""
-        result = Config._parse_file_entry("path/to/file")
-        assert result == FileEntry(source="path/to/file", is_init_only=False)
-        assert result.target is None
-
-    def test_legacy_dict_format(self) -> None:
-        """Legacy {path, init_only} dict returns FileEntry with no rename."""
-        result = Config._parse_file_entry({"path": "CLAUDE.md", "init_only": True})
-        assert result == FileEntry(source="CLAUDE.md", is_init_only=True, target=None)
-
-    def test_rename_format(self) -> None:
-        """New {source, target, init_only} dict returns FileEntry with rename."""
-        entry = {"source": ".gitignore.hub", "target": ".gitignore", "init_only": True}
-        result = Config._parse_file_entry(entry)
-        assert result == FileEntry(
-            source=".gitignore.hub", is_init_only=True, target=".gitignore"
-        )
-
-    def test_rename_format_without_init_only(self) -> None:
-        """Rename without init_only defaults to False."""
-        entry = {"source": "settings.hub.json", "target": "settings.json"}
-        result = Config._parse_file_entry(entry)
-        assert result == FileEntry(
-            source="settings.hub.json", is_init_only=False, target="settings.json"
-        )
-
-    def test_source_without_target(self) -> None:
-        """Source key without target works (no rename)."""
-        entry = {"source": "README.md"}
-        result = Config._parse_file_entry(entry)
-        assert result == FileEntry(source="README.md", is_init_only=False, target=None)
-
-    def test_glob_with_rename_raises_error(self) -> None:
-        """Glob pattern combined with rename raises ValueError."""
-        entry = {"source": "*.md", "target": "docs.md"}
-        with pytest.raises(ValueError, match="Glob patterns cannot be combined"):
-            Config._parse_file_entry(entry)
-
-    def test_unexpected_type_raises_error(self) -> None:
-        """Non-str/dict type raises TypeError."""
-        with pytest.raises(TypeError, match="Unexpected file entry type"):
-            Config._parse_file_entry(42)
-
-    def test_dict_without_source_or_path_raises_value_error(self) -> None:
-        """Dict entry missing both 'source' and 'path' raises ValueError."""
-        with pytest.raises(ValueError, match="must contain 'source' or 'path' key"):
-            Config._parse_file_entry({"target": ".git/info/exclude"})
-
-    def test_dict_with_only_init_only_raises_value_error(self) -> None:
-        """Dict entry with only 'init_only' key raises ValueError."""
-        with pytest.raises(ValueError, match="must contain 'source' or 'path' key"):
-            Config._parse_file_entry({"init_only": True})
-
-    def test_empty_dict_raises_value_error(self) -> None:
-        """Empty dict raises ValueError."""
-        with pytest.raises(ValueError, match="must contain 'source' or 'path' key"):
-            Config._parse_file_entry({})
-
-
-class TestGetFileMappingWithRename:
-    """Test that get_file_mapping uses rename rules correctly."""
-
-    def test_rename_maps_source_to_target(
-        self, temp_hub_dir: Path, temp_target_dir: Path
+    def test_project_file_maps_back_to_source_name(
+        self, hub_dir: Path, project_dir: Path
     ) -> None:
-        """Hub's .gitignore.hub maps to project's .gitignore."""
-        # Create hub file with hub-side name
-        (temp_hub_dir / ".gitignore.hub").write_text("*.pyc\n")
+        """プロジェクト側にしか無いファイルは、Hub 側では ``source`` の名前になる。"""
+        write_files(project_dir, {".gitignore": "*.pyc\n"})
+        hub, tool = single_tool(hub_dir, [RENAME])
 
-        config = _write_config(
-            temp_hub_dir,
-            "git_config",
-            [{"source": ".gitignore.hub", "target": ".gitignore", "init_only": True}],
-        )
-
-        mapping = config.get_file_mapping("git_config", temp_target_dir, "test_set")
-
-        assert len(mapping) == 1
-        source = list(mapping.keys())[0]
-        target = list(mapping.values())[0]
-        assert source.name == ".gitignore.hub"
-        assert target.name == ".gitignore"
-
-    def test_rename_reverse_direction(
-        self, temp_hub_dir: Path, temp_target_dir: Path
-    ) -> None:
-        """Project's .gitignore maps back to hub's .gitignore.hub."""
-        # Only project-side file exists
-        (temp_target_dir / ".gitignore").write_text("*.pyc\n")
-
-        config = _write_config(
-            temp_hub_dir,
-            "git_config",
-            [{"source": ".gitignore.hub", "target": ".gitignore"}],
-        )
-
-        mapping = config.get_file_mapping("git_config", temp_target_dir, "test_set")
-
-        assert len(mapping) == 1
-        source = list(mapping.keys())[0]
-        target = list(mapping.values())[0]
-        # Source is hub-side name, target is project-side name
-        assert source.name == ".gitignore.hub"
-        assert target.name == ".gitignore"
-
-    def test_no_rename_backward_compat(
-        self, temp_hub_dir: Path, temp_target_dir: Path
-    ) -> None:
-        """Legacy format still works: same name on both sides."""
-        (temp_hub_dir / "CLAUDE.md").write_text("# Claude")
-
-        config = _write_config(
-            temp_hub_dir,
-            "claude_config",
-            [{"path": "CLAUDE.md", "init_only": True}],
-        )
-
-        mapping = config.get_file_mapping("claude_config", temp_target_dir, "test_set")
-
-        assert len(mapping) == 1
-        source = list(mapping.keys())[0]
-        target = list(mapping.values())[0]
-        assert source.name == "CLAUDE.md"
-        assert target.name == "CLAUDE.md"
-
-
-class TestGetSourceFilesRelativeWithRename:
-    """Test that get_source_files_relative uses target name as key."""
-
-    def test_rename_entry_keyed_by_target(self, temp_hub_dir: Path) -> None:
-        """Rename entries use target (project-side) name as the key."""
-        (temp_hub_dir / ".gitignore.hub").write_text("*.pyc\n")
-
-        config = _write_config(
-            temp_hub_dir,
-            "git_config",
-            [{"source": ".gitignore.hub", "target": ".gitignore"}],
-        )
-
-        relative_map = config.get_source_files_relative("git_config", "test_set")
-
-        # Key should be the target name, not the source name
-        assert ".gitignore" in relative_map
-        assert ".gitignore.hub" not in relative_map
-        assert relative_map[".gitignore"].name == ".gitignore.hub"
-
-
-class TestGetTargetFilesWithRename:
-    """Test that get_target_files uses target name for project-side path."""
-
-    def test_rename_uses_target_name(
-        self, temp_hub_dir: Path, temp_target_dir: Path
-    ) -> None:
-        """Target files use project-side name from rename config."""
-        config = _write_config(
-            temp_hub_dir,
-            "git_config",
-            [{"source": ".gitignore.hub", "target": ".gitignore"}],
-        )
-
-        targets = config.get_target_files("git_config", temp_target_dir, "test_set")
-
-        assert len(targets) == 1
-        assert targets[0].name == ".gitignore"
-
-
-class TestGetInitOnlyFilesWithRename:
-    """Test that init_only detection works with rename entries."""
-
-    def test_rename_entry_detected_as_init_only(self, temp_hub_dir: Path) -> None:
-        """Rename entries with init_only=true are detected."""
-        config = _write_config(
-            temp_hub_dir,
-            "git_config",
-            [{"source": ".gitignore.hub", "target": ".gitignore", "init_only": True}],
-        )
-
-        init_only = config.get_init_only_files("git_config", "test_set")
-
-        # init_only uses the hub-side source name
-        assert ".gitignore.hub" in init_only
-
-    def test_rename_entry_without_init_only_not_included(
-        self, temp_hub_dir: Path
-    ) -> None:
-        """Rename entries without init_only are not in init_only set."""
-        config = _write_config(
-            temp_hub_dir,
-            "git_config",
-            [{"source": ".gitignore.hub", "target": ".gitignore"}],
-        )
-
-        init_only = config.get_init_only_files("git_config", "test_set")
-
-        assert len(init_only) == 0
-
-
-class TestRenameGlobOverlap:
-    """A renamed file must not be duplicated by an overlapping glob.
-
-    Regression test: hub-side "hub.mcp.json" renamed to project-side
-    ".mcp.json" while a glob like "**/*" also matches both files. Without
-    target-uniqueness guards the glob created phantom mappings
-    (missing-source ".mcp.json" / missing-target "hub.mcp.json").
-    """
+        assert file_mapping(hub, tool, project_dir) == {
+            hub_dir / ".gitignore.hub": project_dir / ".gitignore"
+        }
 
     @pytest.mark.parametrize("glob_first", [True, False])
-    def test_rename_entry_wins_over_glob(
-        self, temp_hub_dir: Path, temp_target_dir: Path, glob_first: bool
+    def test_rename_wins_over_overlapping_glob(
+        self, hub_dir: Path, project_dir: Path, glob_first: bool
     ) -> None:
-        """Only the rename mapping remains, regardless of entry order."""
-        (temp_hub_dir / "hub.mcp.json").write_text('{"hub": true}')
-        (temp_target_dir / ".mcp.json").write_text('{"hub": true}')
+        """改名したファイルを、glob が別のファイルとして拾わない。
 
-        rename_entry = {"source": "hub.mcp.json", "target": ".mcp.json"}
-        files = ["*", rename_entry] if glob_first else [rename_entry, "*"]
-        config = _write_config(temp_hub_dir, "tool", files)
+        Hub 側の ``hub.mcp.json`` とプロジェクト側の ``.mcp.json`` は、どちらも
+        ``*`` に一致する。項目の順序によらず、改名の対応だけが残る。
+        """
+        write_files(hub_dir, {"hub.mcp.json": "{}"})
+        write_files(project_dir, {".mcp.json": "{}"})
+        rename = {"source": "hub.mcp.json", "target": ".mcp.json"}
+        hub, tool = single_tool(hub_dir, ["*", rename] if glob_first else [rename, "*"])
 
-        mapping = config.get_file_mapping("tool", temp_target_dir, "test_set")
+        assert file_mapping(hub, tool, project_dir) == {
+            hub_dir / "hub.mcp.json": project_dir / ".mcp.json"
+        }
 
-        # Drop the config.yaml itself if matched by the glob
-        mapping = {k: v for k, v in mapping.items() if "config.yaml" not in k.name}
-        assert mapping == {temp_hub_dir / "hub.mcp.json": temp_target_dir / ".mcp.json"}
+
+class TestHubFilesWithRename:
+    """hub_files_by_project_name() は、プロジェクト側の名前をキーにする。"""
+
+    def test_renamed_file_is_keyed_by_target(self, hub_dir: Path) -> None:
+        """改名するファイルのキーは ``target``。値は Hub 側のパス。"""
+        write_files(hub_dir, {".gitignore.hub": "*.pyc\n"})
+        hub, tool = single_tool(hub_dir, [RENAME])
+
+        assert hub_files_by_project_name(hub, tool) == {
+            ".gitignore": hub_dir / ".gitignore.hub"
+        }
+
+
+class TestSyncWithRename:
+    """改名する項目の同期。"""
+
+    def test_copies_to_target_name(self, hub_dir: Path, project_dir: Path) -> None:
+        """Hub 側のファイルを、プロジェクト側の名前で届ける。"""
+        write_files(hub_dir, {".gitignore.hub": "*.pyc\n"})
+        hub, tool = single_tool(hub_dir, [RENAME])
+
+        synced = FileSyncer(hub).sync_tool(tool, ENV_SET, project_dir, "local")
+
+        assert synced == 1
+        assert (project_dir / ".gitignore").read_text() == "*.pyc\n"
+        assert not (project_dir / ".gitignore.hub").exists()
+
+    def test_init_only_rename_is_not_overwritten(
+        self, hub_dir: Path, project_dir: Path
+    ) -> None:
+        """``init_only`` の改名は、プロジェクト側に既にあれば上書きしない。"""
+        write_files(hub_dir, {".gitignore.hub": "hub\n"})
+        write_files(project_dir, {".gitignore": "project\n"})
+        hub, tool = single_tool(hub_dir, [{**RENAME, "init_only": True}])
+
+        synced = FileSyncer(hub).sync_tool(tool, ENV_SET, project_dir, "local")
+
+        assert synced == 0
+        assert (project_dir / ".gitignore").read_text() == "project\n"
+
+
+class TestCompareMergeWithRename:
+    """改名する項目を持つ環境セット同士の ``compare --merge``。"""
+
+    def test_missing_file_is_created_under_hub_side_name(
+        self, hub_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """片方の環境セットにしか無いファイルは、相手側にも Hub 側の名前で作る。"""
+        config = {
+            "environment_sets": {
+                name: {"tools": {"git": {"project_dir": name, "files": [RENAME]}}}
+                for name in ("a", "b")
+            }
+        }
+        write_files(
+            hub_dir,
+            {"config.yaml": yaml.safe_dump(config), "a/.gitignore.hub": "*.pyc\n"},
+        )
+        monkeypatch.chdir(hub_dir)
+
+        result = CliRunner().invoke(main, ["compare", "a", "b", "--merge"], input="1\n")
+
+        assert result.exit_code == 0
+        assert (hub_dir / "b/.gitignore.hub").read_text() == "*.pyc\n"
+        assert not (hub_dir / "b/.gitignore").exists()

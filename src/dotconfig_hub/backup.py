@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-from .config import is_within
+from .paths import is_within
 
 # Timestamp format shared by all backup suffixes (e.g. 20260612_153000)
 BACKUP_TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"

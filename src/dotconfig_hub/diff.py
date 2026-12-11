@@ -1,83 +1,47 @@
-"""File comparison and difference display utilities."""
+"""2 つのファイルを比べ、差分を表示する。"""
 
 import difflib
 from pathlib import Path
-from typing import List, Tuple
+from typing import List
 
 from rich.columns import Columns
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 
+_LEXERS = {"yml": "yaml", "yaml": "yaml", "md": "markdown", "py": "python"}
+
 
 class DiffViewer:
-    """Handles file comparison and visual difference display."""
+    """Hub 側とプロジェクト側のファイルを比べて表示する。
+
+    どのメソッドも、``source_path`` が Hub 側、``target_path`` がプロジェクト側。
+    """
 
     def __init__(self) -> None:
-        """Initialize the diff viewer."""
+        """出力先のコンソールを用意する。"""
         self.console = Console()
 
-    @staticmethod
-    def _is_directory(path: Path) -> bool:
-        """Return True if path exists and is a directory."""
-        return path.exists() and path.is_dir()
-
-    @staticmethod
-    def _read_file_lines(path: Path) -> List[str]:
-        """Read file as list of lines, returning [] if the file doesn't exist."""
-        if not path.exists():
-            return []
-        with open(path, "r", encoding="utf-8") as f:
-            return f.readlines()
-
     def compare_files(self, source_path: Path, target_path: Path) -> bool:
-        """Compare two files and return True if they are different.
+        """2 つのファイルに差があれば True を返す。
 
-        Args:
-            source_path: Path to source file
-            target_path: Path to target file
-
-        Returns:
-            True if files are different, False if identical
-
+        片側にしか無いときは差がある。どちらかがディレクトリなら差が無いとして扱う。
         """
-        if self._is_directory(source_path) or self._is_directory(target_path):
+        if source_path.is_dir() or target_path.is_dir():
             return False
         if not target_path.exists() or not source_path.exists():
             return True
-
-        with open(source_path, "r", encoding="utf-8") as f:
-            source_content = f.read()
-        with open(target_path, "r", encoding="utf-8") as f:
-            target_content = f.read()
-
-        return source_content != target_content
+        return _read_text(source_path) != _read_text(target_path)
 
     def get_diff_lines(self, source_path: Path, target_path: Path) -> List[str]:
-        """Get unified diff lines between two files.
-
-        Args:
-            source_path: Path to source file
-            target_path: Path to target file
-
-        Returns:
-            List of diff lines
-
-        """
-        if self._is_directory(source_path) or self._is_directory(target_path):
+        """プロジェクト側から Hub 側への unified diff の行を返す。"""
+        if source_path.is_dir() or target_path.is_dir():
             return []
-
-        source_lines = self._read_file_lines(source_path)
-        target_lines = self._read_file_lines(target_path)
-
-        return list(
-            difflib.unified_diff(
-                target_lines,
-                source_lines,
-                fromfile=f"Project: {target_path}",
-                tofile=f"Hub: {source_path}",
-                lineterm="",
-            )
+        return _unified_diff(
+            source_path,
+            target_path,
+            fromfile=f"Project: {target_path}",
+            tofile=f"Hub: {source_path}",
         )
 
     def display_diff(
@@ -87,13 +51,13 @@ class DiffViewer:
         show_full: bool = False,
         show_context: bool = False,
     ) -> None:
-        """Display visual diff between two files.
+        """2 つのファイルの差分を表示する。
 
         Args:
-            source_path: Path to source file (central repo)
-            target_path: Path to target file (project)
-            show_full: If True, show full file contents side by side
-            show_context: If True, show changes with context (default unified diff)
+            source_path: Hub 側のファイル
+            target_path: プロジェクト側のファイル
+            show_full: True なら、両方のファイルの全文を左右に並べる
+            show_context: True なら、変更の前後 1 行だけを付けた差分にする
 
         """
         self.console.print("\n[bold blue]Comparing files:[/bold blue]")
@@ -103,7 +67,14 @@ class DiffViewer:
         if not target_path.exists():
             self.console.print("\n[red]Target file does not exist[/red]")
             if source_path.exists() and show_full:
-                self._display_file_content(source_path, "Source (will be created)")
+                self.console.print(
+                    _file_panel(
+                        source_path,
+                        "Source (will be created)",
+                        "blue",
+                        _lexer(source_path),
+                    )
+                )
             return
 
         if not source_path.exists():
@@ -111,131 +82,117 @@ class DiffViewer:
             return
 
         if show_full:
-            self._display_side_by_side(source_path, target_path)
-        elif show_context:
-            self._display_context_diff(source_path, target_path)
-        else:
-            self._display_unified_diff(source_path, target_path)
-
-    def _display_unified_diff(self, source_path: Path, target_path: Path) -> None:
-        """Display unified diff format."""
-        diff_lines = self.get_diff_lines(source_path, target_path)
-
-        if not diff_lines:
-            self.console.print("\n[green]Files are identical[/green]")
-            return
-
-        # Create syntax highlighted diff.
-        # Gutter line numbers are disabled on purpose: they would be relative
-        # to the diff text, not the source files. Absolute positions are
-        # conveyed by the standard "@@ -X,Y +A,B @@" hunk headers (issue #13).
-        diff_text = "\n".join(diff_lines)
-        syntax = Syntax(diff_text, "diff", theme="monokai", line_numbers=False)
-
-        self.console.print("\n[bold]Differences:[/bold]")
-        self.console.print(Panel(syntax, title="Unified Diff", border_style="blue"))
-
-    def _display_context_diff(self, source_path: Path, target_path: Path) -> None:
-        """Display changed lines with minimal (1 line) context.
-
-        Uses unified diff format so the "@@ -X,Y +A,B @@" hunk headers carry
-        the actual line numbers of both files (issue #13). The previous
-        implementation filtered a context diff and lost line number
-        information entirely.
-        """
-        source_lines = self._read_file_lines(source_path)
-        target_lines = self._read_file_lines(target_path)
-
-        diff_lines = list(
-            difflib.unified_diff(
-                target_lines,
-                source_lines,
-                fromfile=f"Project: {target_path.name}",
-                tofile=f"Hub: {source_path.name}",
-                n=1,  # Only 1 line of context
-                lineterm="",
+            # 色分けは両側とも Hub 側の拡張子で決める
+            lexer = _lexer(source_path)
+            self.console.print("\n[bold]Side-by-side comparison:[/bold]")
+            self.console.print(
+                Columns(
+                    [
+                        _file_panel(source_path, "Hub", "green", lexer),
+                        _file_panel(target_path, "Project", "yellow", lexer),
+                    ],
+                    equal=True,
+                    expand=True,
+                )
             )
-        )
+        elif show_context:
+            self._display_diff_panel(
+                _unified_diff(
+                    source_path,
+                    target_path,
+                    fromfile=f"Project: {target_path.name}",
+                    tofile=f"Hub: {source_path.name}",
+                    context_lines=1,
+                ),
+                heading="Changes only (with minimal context):",
+                title="Context Diff",
+                border_style="yellow",
+            )
+        else:
+            self._display_diff_panel(
+                self.get_diff_lines(source_path, target_path),
+                heading="Differences:",
+                title="Unified Diff",
+                border_style="blue",
+            )
 
+    def _display_diff_panel(
+        self, diff_lines: List[str], heading: str, title: str, border_style: str
+    ) -> None:
+        """差分の行を枠に入れて表示する。差分が無ければその旨を表示する。"""
         if not diff_lines:
             self.console.print("\n[green]Files are identical[/green]")
             return
-
-        diff_text = "\n".join(diff_lines)
-        syntax = Syntax(diff_text, "diff", theme="monokai", line_numbers=False)
-
-        self.console.print("\n[bold]Changes only (with minimal context):[/bold]")
-        self.console.print(Panel(syntax, title="Context Diff", border_style="yellow"))
-
-    @staticmethod
-    def _get_lexer(file_path: Path) -> str:
-        """Determine Pygments lexer name from file extension."""
-        ext = file_path.suffix.lstrip(".")
-        return {"yml": "yaml", "yaml": "yaml", "md": "markdown", "py": "python"}.get(
-            ext, "text"
-        )
-
-    def _display_side_by_side(self, source_path: Path, target_path: Path) -> None:
-        """Display files side by side."""
-        with open(source_path, "r", encoding="utf-8") as f:
-            source_content = f.read()
-
-        with open(target_path, "r", encoding="utf-8") as f:
-            target_content = f.read()
-
-        lexer = self._get_lexer(source_path)
-
-        # Create syntax highlighted panels
-        source_syntax = Syntax(
-            source_content, lexer, theme="monokai", line_numbers=True
-        )
-        target_syntax = Syntax(
-            target_content, lexer, theme="monokai", line_numbers=True
-        )
-
-        source_panel = Panel(source_syntax, title="Hub", border_style="green")
-        target_panel = Panel(target_syntax, title="Project", border_style="yellow")
-
-        self.console.print("\n[bold]Side-by-side comparison:[/bold]")
+        self.console.print(f"\n[bold]{heading}[/bold]")
         self.console.print(
-            Columns([source_panel, target_panel], equal=True, expand=True)
+            Panel(diff_syntax(diff_lines), title=title, border_style=border_style)
         )
 
-    def _display_file_content(self, file_path: Path, title: str) -> None:
-        """Display a single file's content."""
-        with open(file_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        lexer = self._get_lexer(file_path)
-        syntax = Syntax(content, lexer, theme="monokai", line_numbers=True)
-        panel = Panel(syntax, title=title, border_style="blue")
-
-        self.console.print(panel)
-
-    def display_summary(self, differences: List[Tuple[Path, Path, bool]]) -> None:
-        """Display summary of all differences found.
+    def display_summary(self, project_paths: List[Path]) -> None:
+        """差分のあるファイルの一覧を表示する。
 
         Args:
-            differences: List of (source, target, has_diff) tuples
+            project_paths: 差分のあるファイルの、プロジェクト側のパス
 
         """
-        if not differences:
-            self.console.print(
-                "\n[green]No files to sync - all files are identical[/green]"
-            )
-            return
-
         self.console.print(
-            f"\n[bold]Found {len(differences)} file(s) with differences:[/bold]"
+            f"\n[bold]Found {len(project_paths)} file(s) with differences:[/bold]"
         )
+        for path in project_paths:
+            status = (
+                "[red]Different[/red]" if path.exists() else "[yellow]Missing[/yellow]"
+            )
+            self.console.print(f"  • {path.name}: {status}")
 
-        for _source, target, has_diff in differences:
-            if has_diff:
-                status = (
-                    "[red]Different[/red]"
-                    if target.exists()
-                    else "[yellow]Missing[/yellow]"
-                )
-                self.console.print(f"  • {target.name}: {status}")
-            else:
-                self.console.print(f"  • {target.name}: [green]Identical[/green]")
+
+def diff_syntax(diff_lines: List[str]) -> Syntax:
+    """差分の行を色付きで表示するオブジェクトにする。
+
+    行番号は付けない。付けると差分のテキストの中での行番号になり、ファイルの
+    行番号と食い違う。ファイルの中の位置は ``@@ -X,Y +A,B @@`` の行が示す。
+    """
+    return Syntax("\n".join(diff_lines), "diff", theme="monokai", line_numbers=False)
+
+
+def _unified_diff(
+    source_path: Path,
+    target_path: Path,
+    fromfile: str,
+    tofile: str,
+    context_lines: int = 3,
+) -> List[str]:
+    """``target_path`` から ``source_path`` への unified diff の行を返す。"""
+    return list(
+        difflib.unified_diff(
+            _read_lines(target_path),
+            _read_lines(source_path),
+            fromfile=fromfile,
+            tofile=tofile,
+            n=context_lines,
+            lineterm="",
+        )
+    )
+
+
+def _lexer(path: Path) -> str:
+    """拡張子から、色分けに使う Pygments の lexer 名を決める。"""
+    return _LEXERS.get(path.suffix.lstrip("."), "text")
+
+
+def _file_panel(path: Path, title: str, border_style: str, lexer: str) -> Panel:
+    """ファイルの全文を、行番号付きで枠に入れる。"""
+    syntax = Syntax(_read_text(path), lexer, theme="monokai", line_numbers=True)
+    return Panel(syntax, title=title, border_style=border_style)
+
+
+def _read_text(path: Path) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def _read_lines(path: Path) -> List[str]:
+    """ファイルの行を返す。ファイルが無ければ空。"""
+    if not path.exists():
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        return f.readlines()

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional
 
 import click
 import yaml
@@ -12,7 +12,7 @@ from rich.table import Table
 
 from .backup import BACKUP_TIMESTAMP_FORMAT, BackupManager
 from .compare import EnvSetComparer
-from .config import Config
+from .hub_config import HubConfig
 from .project_config import ProjectConfig
 from .project_mapping import ProjectMapping
 from .sync import FileSyncer
@@ -20,11 +20,11 @@ from .sync import FileSyncer
 console = Console()
 
 
-def _load_templates_config(config_file: Path) -> Optional[dict]:
-    """Load and validate templates config.yaml.
+def _load_templates_config(config_file: Path) -> Optional[HubConfig]:
+    """テンプレートのディレクトリの config.yaml を読み込む。
 
-    Returns config dict on success, None on failure (with error printed to console).
-    Related: used by setup() and global_config() commands.
+    ファイルが無い、読めない、``environment_sets`` を持たないときは、理由を
+    表示して None を返す。
     """
     if not config_file.exists():
         console.print(
@@ -37,33 +37,32 @@ def _load_templates_config(config_file: Path) -> Optional[dict]:
 
     try:
         with open(config_file, "r", encoding="utf-8") as f:
-            templates_config = yaml.safe_load(f)
+            data = yaml.safe_load(f)
 
-        if not templates_config or "environment_sets" not in templates_config:
+        if not data or "environment_sets" not in data:
             console.print("[red]Error: Invalid config.yaml format[/red]")
             console.print(
                 "[yellow]The config.yaml should contain 'environment_sets'[/yellow]"
             )
             return None
 
-        return templates_config
+        return HubConfig.from_data(data, config_file.parent)
 
     except Exception as e:
         console.print(f"[red]Error reading templates config: {e}[/red]")
         return None
 
 
-def _prompt_for_directory(cancel_message: str = "cancelled") -> Optional[Path]:
-    """Interactively prompt the user for a valid directory path.
+def _prompt_for_directory(cancel_message: str) -> Optional[Path]:
+    """存在するディレクトリが入力されるまで、パスを尋ねる。
 
-    Loops until the user enters an existing directory or declines to retry.
-    Handles quoted paths and tilde expansion.
+    引用符で囲んだパスと ``~`` を受け付ける。
 
     Args:
-        cancel_message: Message fragment shown when the user cancels.
+        cancel_message: やり直しを断られたときに表示する文言
 
     Returns:
-        Resolved Path to a valid directory, or None if the user cancelled.
+        解決済みのディレクトリ。やり直しを断られたら None
 
     """
     while True:
@@ -82,23 +81,43 @@ def _prompt_for_directory(cancel_message: str = "cancelled") -> Optional[Path]:
             return None
 
 
-def _validate_env_sets(env_sets: list, available: list) -> Optional[list]:
-    """Validate environment set names against available sets.
+def _parse_env_set_names(text: str) -> List[str]:
+    """カンマ区切りの環境セット名を、空白と空の要素を除いたリストにする。"""
+    return [name.strip() for name in text.split(",") if name.strip()]
 
-    Args:
-        env_sets: List of environment set names to validate.
-        available: List of valid environment set names.
 
-    Returns:
-        The validated list on success, or None if invalid names were found.
-
-    """
-    invalid = [s for s in env_sets if s not in available]
+def _all_env_sets_known(env_sets: List[str], available: List[str]) -> bool:
+    """環境セット名がすべて ``available`` にあるかを返す。無い名前は表示する。"""
+    invalid = [name for name in env_sets if name not in available]
     if invalid:
         console.print(f"[red]Invalid environment sets: {', '.join(invalid)}[/red]")
         console.print(f"[yellow]Available sets: {', '.join(available)}[/yellow]")
+    return not invalid
+
+
+def _load_project_hub(project_config: ProjectConfig, hint: str) -> Optional[HubConfig]:
+    """プロジェクトのセットアップを確かめ、Hub の設定を読み込む。
+
+    セットアップに問題があれば、問題と、次に実行するコマンドを示す ``hint`` を
+    表示して None を返す。
+    """
+    issues = project_config.validate_setup()
+    if issues:
+        console.print("[red]Setup issues found:[/red]")
+        for issue in issues:
+            console.print(f"  • {issue}")
+        console.print(f"\n[yellow]{hint}[/yellow]")
         return None
-    return env_sets
+    return HubConfig.load(project_config.get_templates_config_path())
+
+
+def _track_project(project_config: ProjectConfig) -> None:
+    """カレントディレクトリのプロジェクトと有効な環境セットを、Hub に記録する。"""
+    project_mapping = ProjectMapping(project_config.get_templates_source())
+    project_mapping.add_project(
+        Path.cwd(), project_config.get_active_environment_sets()
+    )
+    project_mapping.save_mapping()
 
 
 @click.group()
@@ -109,7 +128,6 @@ def main() -> None:
     This tool helps you manage and distribute your favorite dotfiles and configuration
     templates across development projects.
     """
-    pass
 
 
 @main.command()
@@ -119,7 +137,7 @@ def main() -> None:
     type=click.Path(exists=True, file_okay=False, path_type=Path),
     help="Path to templates directory",
 )
-def setup(templates_dir: Path) -> None:
+def setup(templates_dir: Optional[Path]) -> None:
     """Set up dotconfig-hub with templates directory.
 
     This command configures the templates source directory for the current project.
@@ -161,13 +179,12 @@ def setup(templates_dir: Path) -> None:
             if templates_dir is None:
                 return
 
-    # Validate templates directory and load config
     templates_dir = templates_dir.resolve()
-    templates_config = _load_templates_config(templates_dir / "config.yaml")
-    if templates_config is None:
+    hub = _load_templates_config(templates_dir / "config.yaml")
+    if hub is None:
         return
 
-    env_sets = [*templates_config["environment_sets"]]
+    env_sets = list(hub.environment_sets)
     console.print(
         f"[green]Found {len(env_sets)} environment sets: {', '.join(env_sets)}[/green]"
     )
@@ -203,7 +220,7 @@ def setup(templates_dir: Path) -> None:
     "-e",
     help="Comma-separated list of default environment sets",
 )
-def global_config(templates_dir: Path, env_sets: str) -> None:
+def global_config(templates_dir: Optional[Path], env_sets: Optional[str]) -> None:
     """Configure global defaults for dotconfig-hub setup.
 
     This command sets up global default values that will be suggested
@@ -239,21 +256,20 @@ def global_config(templates_dir: Path, env_sets: str) -> None:
             if templates_dir is None:
                 return
 
-    # Validate templates directory and load config
     templates_dir = templates_dir.resolve()
-    templates_config = _load_templates_config(templates_dir / "config.yaml")
-    if templates_config is None:
+    hub = _load_templates_config(templates_dir / "config.yaml")
+    if hub is None:
         return
 
-    available_env_sets = [*templates_config["environment_sets"]]
+    available_env_sets = list(hub.environment_sets)
     console.print(
         f"[green]Available environment sets: {', '.join(available_env_sets)}[/green]"
     )
 
     environment_sets = []
     if env_sets:
-        environment_sets = [s.strip() for s in env_sets.split(",") if s.strip()]
-        if _validate_env_sets(environment_sets, available_env_sets) is None:
+        environment_sets = _parse_env_set_names(env_sets)
+        if not _all_env_sets_known(environment_sets, available_env_sets):
             return
     else:
         current_global_env_sets = project_config.get_global_environment_sets()
@@ -269,12 +285,9 @@ def global_config(templates_dir: Path, env_sets: str) -> None:
             console.print(f"[dim]Available: {', '.join(available_env_sets)}[/dim]")
 
             env_input = Prompt.ask("Environment sets (optional)", default="")
-            if env_input.strip():
-                environment_sets = [
-                    s.strip() for s in env_input.split(",") if s.strip()
-                ]
-                if _validate_env_sets(environment_sets, available_env_sets) is None:
-                    return
+            environment_sets = _parse_env_set_names(env_input)
+            if not _all_env_sets_known(environment_sets, available_env_sets):
+                return
 
     project_config.save_global_config(templates_dir, environment_sets)
 
@@ -291,44 +304,40 @@ def global_config(templates_dir: Path, env_sets: str) -> None:
     )
 
 
-def _resolve_env_set_choice(
-    templates_config: dict, env_set: Optional[str]
-) -> Optional[str]:
-    """Resolve an environment set name, prompting interactively if needed.
+def _resolve_env_set_choice(hub: HubConfig, env_set: Optional[str]) -> Optional[str]:
+    """環境セット名を決める。指定が無ければ、一覧を見せて番号か名前で選ばせる。
 
-    Shared by `init` and `add`. Returns None when the given name is unknown.
+    指定された名前が Hub に無ければ、その旨を表示して None を返す。
     """
-    available_sets = [*templates_config["environment_sets"]]
+    available_sets = list(hub.environment_sets)
 
     if not env_set:
         console.print("Available environment sets:")
-        for i, set_name in enumerate(available_sets, 1):
-            set_config = templates_config["environment_sets"][set_name]
-            description = set_config.get("description", "No description")
-            console.print(f"  {i}. [cyan]{set_name}[/cyan]: {description}")
+        for number, set_name in enumerate(available_sets, 1):
+            description = _description(hub, set_name)
+            console.print(f"  {number}. [cyan]{set_name}[/cyan]: {description}")
 
-        while True:
-            choice = Prompt.ask(
-                "\nSelect environment set (number or name)",
-                choices=[str(i) for i in range(1, len(available_sets) + 1)]
-                + available_sets,
-                show_choices=False,
-            )
-
-            if choice.isdigit():
-                idx = int(choice) - 1
-                if 0 <= idx < len(available_sets):
-                    return available_sets[idx]
-            elif choice in available_sets:
-                return choice
-
-            console.print("[red]Invalid choice[/red]")
+        choice = Prompt.ask(
+            "\nSelect environment set (number or name)",
+            choices=[str(number) for number in range(1, len(available_sets) + 1)]
+            + available_sets,
+            show_choices=False,
+        )
+        if choice.isdigit() and 1 <= int(choice) <= len(available_sets):
+            return available_sets[int(choice) - 1]
+        return choice
 
     if env_set not in available_sets:
         console.print(f"[red]Unknown environment set: {env_set}[/red]")
         console.print(f"[yellow]Available sets: {', '.join(available_sets)}[/yellow]")
         return None
     return env_set
+
+
+def _description(hub: HubConfig, set_name: str) -> str:
+    """環境セットの説明。書かれていなければ、その旨の文言。"""
+    description = hub.environment_sets[set_name].description
+    return "No description" if description is None else description
 
 
 @main.command()
@@ -339,7 +348,7 @@ def _resolve_env_set_choice(
     is_flag=True,
     help="Force initialization even if already configured",
 )
-def init(env_set: str, force: bool) -> None:
+def init(env_set: Optional[str], force: bool) -> None:
     """Initialize current project with configuration templates.
 
     This command sets up the current project to use specific environment sets
@@ -354,20 +363,11 @@ def init(env_set: str, force: bool) -> None:
     console.print("\n[bold blue]dotconfig-hub Project Initialization[/bold blue]")
 
     project_config = ProjectConfig()
-
-    issues = project_config.validate_setup()
-    if issues:
-        console.print("[red]Setup issues found:[/red]")
-        for issue in issues:
-            console.print(f"  • {issue}")
-        console.print("\n[yellow]Run 'dotconfig-hub setup' first[/yellow]")
+    hub = _load_project_hub(project_config, hint="Run 'dotconfig-hub setup' first")
+    if hub is None:
         return
 
-    templates_config_path = project_config.get_templates_config_path()
-    with open(templates_config_path, "r", encoding="utf-8") as f:
-        templates_config = yaml.safe_load(f)
-
-    env_set = _resolve_env_set_choice(templates_config, env_set)
+    env_set = _resolve_env_set_choice(hub, env_set)
     if env_set is None:
         return
 
@@ -377,8 +377,7 @@ def init(env_set: str, force: bool) -> None:
         console.print("Use --force to reconfigure")
         return
 
-    # Replace (not append) the active environment set: the current spec
-    # assumes a project syncs with exactly one environment set at a time.
+    # init は有効な環境セットを置き換える。追加するのは add
     replaced_sets = [s for s in current_sets if s != env_set]
     if replaced_sets:
         console.print(
@@ -386,19 +385,10 @@ def init(env_set: str, force: bool) -> None:
         )
     project_config.set_active_environment_sets([env_set])
     project_config.save_config()
-
-    templates_source = project_config.get_templates_source()
-    project_mapping = ProjectMapping(templates_source)
-    project_mapping.add_project(
-        Path.cwd(), project_config.get_active_environment_sets()
-    )
-    project_mapping.save_mapping()
-
-    set_config = templates_config["environment_sets"][env_set]
-    tools = [*set_config.get("tools", {})]
+    _track_project(project_config)
 
     console.print(f"[green]✓ Environment set '{env_set}' activated[/green]")
-    console.print(f"[dim]Tools available: {', '.join(tools)}[/dim]")
+    console.print(f"[dim]Tools available: {', '.join(hub.tools(env_set))}[/dim]")
     console.print("\n[cyan]Next steps:[/cyan]")
     console.print("  • Run 'dotconfig-hub sync' to synchronize files")
     console.print("  • Run 'dotconfig-hub list' to see configured tools")
@@ -406,7 +396,7 @@ def init(env_set: str, force: bool) -> None:
 
 @main.command()
 @click.option("--env-set", "-e", help="Environment set to add")
-def add(env_set: str) -> None:
+def add(env_set: Optional[str]) -> None:
     """Add an environment set to the project's active sets.
 
     Unlike 'init', which replaces the active environment set, this command
@@ -422,20 +412,11 @@ def add(env_set: str) -> None:
     console.print("\n[bold blue]dotconfig-hub Add Environment Set[/bold blue]")
 
     project_config = ProjectConfig()
-
-    issues = project_config.validate_setup()
-    if issues:
-        console.print("[red]Setup issues found:[/red]")
-        for issue in issues:
-            console.print(f"  • {issue}")
-        console.print("\n[yellow]Run 'dotconfig-hub setup' first[/yellow]")
+    hub = _load_project_hub(project_config, hint="Run 'dotconfig-hub setup' first")
+    if hub is None:
         return
 
-    templates_config_path = project_config.get_templates_config_path()
-    with open(templates_config_path, "r", encoding="utf-8") as f:
-        templates_config = yaml.safe_load(f)
-
-    env_set = _resolve_env_set_choice(templates_config, env_set)
+    env_set = _resolve_env_set_choice(hub, env_set)
     if env_set is None:
         return
 
@@ -446,20 +427,11 @@ def add(env_set: str) -> None:
 
     project_config.add_environment_set(env_set)
     project_config.save_config()
-
-    templates_source = project_config.get_templates_source()
-    project_mapping = ProjectMapping(templates_source)
-    project_mapping.add_project(
-        Path.cwd(), project_config.get_active_environment_sets()
-    )
-    project_mapping.save_mapping()
-
-    set_config = templates_config["environment_sets"][env_set]
-    tools = [*set_config.get("tools", {})]
+    _track_project(project_config)
 
     active_sets = project_config.get_active_environment_sets()
     console.print(f"[green]✓ Environment set '{env_set}' added[/green]")
-    console.print(f"[dim]Tools available: {', '.join(tools)}[/dim]")
+    console.print(f"[dim]Tools available: {', '.join(hub.tools(env_set))}[/dim]")
     console.print(f"[dim]Active sets (sync order): {', '.join(active_sets)}[/dim]")
     console.print("\n[cyan]Next steps:[/cyan]")
     console.print("  • Run 'dotconfig-hub sync' to synchronize files")
@@ -488,11 +460,11 @@ def add(env_set: str) -> None:
     help="Include init_only files even if they already exist at the target",
 )
 def sync(
-    tool: str,
-    env_set: str,
-    file: str,
+    tool: Optional[str],
+    env_set: Optional[str],
+    file: Optional[str],
     dry_run: bool,
-    auto_sync: str,
+    auto_sync: Optional[str],
     sync_all: bool,
 ) -> None:
     """Synchronize configuration files between templates and project.
@@ -512,26 +484,17 @@ def sync(
     """
     console.print("\n[bold blue]dotconfig-hub Sync[/bold blue]")
 
-    # Load project config
     project_config = ProjectConfig()
-
-    # Validate setup
-    issues = project_config.validate_setup()
-    if issues:
-        console.print("[red]Setup issues found:[/red]")
-        for issue in issues:
-            console.print(f"  • {issue}")
-        console.print(
-            "\n[yellow]Run 'dotconfig-hub setup' and 'dotconfig-hub init' first[/yellow]"
-        )
+    hub = _load_project_hub(
+        project_config,
+        hint="Run 'dotconfig-hub setup' and 'dotconfig-hub init' first",
+    )
+    if hub is None:
         return
 
-    templates_config_path = project_config.get_templates_config_path()
-    cfg = Config(config_path=templates_config_path)
-    target_directory = Path.cwd()
+    project_dir = Path.cwd()
     project_mapping = ProjectMapping(project_config.get_templates_source())
-    # --all: include init_only files even if target exists
-    syncer = FileSyncer(cfg, include_init_only=sync_all)
+    syncer = FileSyncer(hub, include_init_only=sync_all)
 
     active_env_sets = project_config.get_active_environment_sets()
     if env_set:
@@ -553,48 +516,43 @@ def sync(
         console.print("[yellow]DRY RUN MODE - No files will be modified[/yellow]\n")
 
     try:
-        all_results = {}
+        results: Dict[str, int] = {}
 
         if file:
             console.print(f"[bold]Syncing specific file: {file}[/bold]")
-            synced = syncer.sync_file(
-                file, target_directory, auto_sync, dry_run, env_set
+            results[f"file/{file}"] = syncer.sync_file(
+                file, project_dir, auto_sync, dry_run, env_set
             )
-            all_results[f"file/{file}"] = synced
         else:
             for env_set_name in active_env_sets:
                 console.print(
                     f"\n[bold magenta]Environment Set: {env_set_name}[/bold magenta]"
                 )
-
-                if tool:
-                    # Sync specific tool
-                    available_tools = cfg.get_tools(env_set_name)
-                    if tool not in available_tools:
-                        console.print(
-                            f"[red]Tool '{tool}' not found in environment set '{env_set_name}'[/red]"
+                if not tool:
+                    results.update(
+                        syncer.sync_environment_set(
+                            env_set_name, project_dir, auto_sync, dry_run
                         )
-                        console.print(
-                            f"[yellow]Available tools: {', '.join(available_tools)}[/yellow]"
-                        )
-                        continue
-
-                    synced = syncer.sync_tool(
-                        tool, target_directory, auto_sync, dry_run, env_set_name
                     )
-                    all_results[f"{env_set_name}/{tool}"] = synced
-                else:
-                    # Sync all tools in environment set
-                    results = syncer.sync_all_tools(
-                        target_directory, auto_sync, dry_run, env_set_name
+                    continue
+
+                tools = hub.tools(env_set_name)
+                if tool not in tools:
+                    console.print(
+                        f"[red]Tool '{tool}' not found in environment set '{env_set_name}'[/red]"
                     )
-                    all_results.update(results)
+                    console.print(
+                        f"[yellow]Available tools: {', '.join(tools)}[/yellow]"
+                    )
+                    continue
+                results[f"{env_set_name}/{tool}"] = syncer.sync_tool(
+                    tools[tool], env_set_name, project_dir, auto_sync, dry_run
+                )
 
-        _display_results(all_results, dry_run)
+        _display_results(results, dry_run)
 
-        # Update project mapping after successful sync
-        if not dry_run and any(count > 0 for count in all_results.values()):
-            project_mapping.add_project(target_directory, active_env_sets)
+        if not dry_run and any(count > 0 for count in results.values()):
+            project_mapping.add_project(project_dir, active_env_sets)
             project_mapping.save_mapping()
             console.print("\n[dim]Updated project mapping[/dim]")
 
@@ -606,12 +564,10 @@ def sync(
 
 
 def _resolve_backup_root(target: str) -> Optional[Path]:
-    """Resolve the directory that clean/rollback operate on.
+    """Clean と rollback が扱うディレクトリを決める。
 
-    'project' maps to the current working directory and 'hub' to the
-    templates source. Hub and Project are handled separately on purpose
-    so each side's backups can be managed independently.
-    Related: BackupManager (backup.py).
+    ``project`` はカレントディレクトリ、``hub`` はテンプレートのディレクトリ。
+    テンプレートのディレクトリが設定されていなければ、その旨を表示して None を返す。
     """
     if target == "project":
         return Path.cwd()
@@ -625,8 +581,8 @@ def _resolve_backup_root(target: str) -> Optional[Path]:
     return source
 
 
-def _display_backup_versions(backups: dict) -> None:
-    """Show available backup versions (timestamp groups) as a table."""
+def _display_backup_versions(backups: Dict[str, List[Path]]) -> None:
+    """バックアップのバージョンを、新しい順に表で表示する。"""
     table = Table(title="Backup versions")
     table.add_column("Version", style="cyan")
     table.add_column("Created", style="white")
@@ -765,8 +721,8 @@ def rollback(target: str, version: Optional[str], yes: bool) -> None:
     )
 
 
-@main.command()
-def list() -> None:
+@main.command(name="list")
+def list_environment_sets() -> None:
     """List available environment sets and tools.
 
     Shows the currently configured templates and active environment sets
@@ -796,22 +752,18 @@ def list() -> None:
             console.print(f"  • {issue}")
         return
 
-    templates_config_path = project_config.get_templates_config_path()
-    with open(templates_config_path, "r", encoding="utf-8") as f:
-        templates_config = yaml.safe_load(f)
+    hub = HubConfig.load(project_config.get_templates_config_path())
 
     console.print("\n[bold]Available Environment Sets:[/bold]")
     active_sets = set(project_config.get_active_environment_sets())
 
-    for set_name, set_config in templates_config["environment_sets"].items():
+    for set_name, env_set in hub.environment_sets.items():
         status = "[green]●[/green]" if set_name in active_sets else "[dim]○[/dim]"
-        description = set_config.get("description", "No description")
-        console.print(f"  {status} [cyan]{set_name}[/cyan]: {description}")
-
-        if set_name in active_sets:
-            tools = [*set_config.get("tools", {})]
-            if tools:
-                console.print(f"    [dim]Tools: {', '.join(tools)}[/dim]")
+        console.print(
+            f"  {status} [cyan]{set_name}[/cyan]: {_description(hub, set_name)}"
+        )
+        if set_name in active_sets and env_set.tools:
+            console.print(f"    [dim]Tools: {', '.join(env_set.tools)}[/dim]")
 
     console.print(
         "\n[dim]Legend: [green]●[/green] Active  [dim]○[/dim] Available[/dim]"
@@ -821,7 +773,7 @@ def list() -> None:
 @main.command()
 @click.option("--env-set", "-e", help="Show projects using specific environment set")
 @click.option("--cleanup", is_flag=True, help="Remove missing projects from mapping")
-def projects(env_set: str, cleanup: bool) -> None:
+def projects(env_set: Optional[str], cleanup: bool) -> None:
     """List projects tracked by dotconfig-hub.
 
     Shows all projects using the templates and their associated environment sets.
@@ -878,14 +830,8 @@ def projects(env_set: str, cleanup: bool) -> None:
             )
             return
 
-        # Convert to list format for consistent display
-        projects = []
-        for path, info in all_projects.items():
-            project_info = info.copy()
-            project_info["path"] = path
-            projects.append(project_info)
+        projects = [{**info, "path": path} for path, info in all_projects.items()]
 
-    # Display projects
     table = Table(title="\nTracked Projects")
     table.add_column("Project Path", style="cyan")
     table.add_column("Environment Sets", style="green")
@@ -896,7 +842,6 @@ def projects(env_set: str, cleanup: bool) -> None:
         env_sets = ", ".join(project.get("environment_sets", []))
         last_synced = project.get("last_synced", "Never")
 
-        # Format timestamp
         if last_synced != "Never":
             try:
                 dt = datetime.fromisoformat(last_synced)
@@ -908,7 +853,6 @@ def projects(env_set: str, cleanup: bool) -> None:
 
     console.print(table)
 
-    # Show usage statistics
     if not env_set:
         usage = project_mapping.get_environment_set_usage()
         if usage:
@@ -946,8 +890,8 @@ def projects(env_set: str, cleanup: bool) -> None:
 def compare(
     set_a: str,
     set_b: str,
-    tool: str,
-    file_pattern: str,
+    tool: Optional[str],
+    file_pattern: Optional[str],
     merge: bool,
     dry_run: bool,
 ) -> None:
@@ -971,10 +915,10 @@ def compare(
     """
     console.print("\n[bold blue]dotconfig-hub Compare[/bold blue]")
 
-    # Config loaded directly from hub — no project setup required
-    cfg = Config()
+    # プロジェクトの設定は使わない。カレントディレクトリから上へ Hub を探す
+    hub = HubConfig.discover(Path.cwd())
 
-    available_sets = cfg.get_environment_sets()
+    available_sets = list(hub.environment_sets)
     for name in (set_a, set_b):
         if name not in available_sets:
             console.print(f"[red]Environment set '{name}' not found[/red]")
@@ -987,7 +931,7 @@ def compare(
         console.print("[yellow]Cannot compare an environment set with itself[/yellow]")
         return
 
-    comparer = EnvSetComparer(cfg, console)
+    comparer = EnvSetComparer(hub, console)
 
     try:
         if merge:
@@ -1013,20 +957,12 @@ def compare(
         console.print("\n[yellow]Compare cancelled by user[/yellow]")
 
 
-def _display_results(results: dict, dry_run: bool) -> None:
-    """Display sync results in a table.
-
-    Args:
-    ----
-        results: Dictionary mapping tool names to sync counts
-        dry_run: Whether this was a dry run
-
-    """
+def _display_results(results: Dict[str, int], dry_run: bool) -> None:
+    """同期した件数を、環境セットとツールごとの表で表示する。"""
     if not results:
         console.print("\n[green]No files needed synchronization[/green]")
         return
 
-    # Create results table
     table = Table(title="\nSync Results" + (" (Dry Run)" if dry_run else ""))
     table.add_column("Environment/Tool", style="cyan")
     table.add_column("Files Synced", style="green")

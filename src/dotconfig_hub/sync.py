@@ -1,510 +1,384 @@
-"""Synchronization logic for AI instruction files."""
+"""Hub とプロジェクトの間でファイルを同期する。"""
 
 import shutil
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm, Prompt
 
 from .backup import BACKUP_TIMESTAMP_FORMAT, make_backup_path
-from .config import Config
 from .diff import DiffViewer
+from .file_mapping import file_mapping
+from .hub_config import HubConfig, Tool
 
 
-class SyncDirection:
-    """Sync direction constants."""
+class SyncAction(Enum):
+    """差分のあるファイル 1 件に対して選べる操作。
 
-    TO_LOCAL = "local"  # Update local files from central
-    TO_REMOTE = "remote"  # Update central files from local
-    SKIP = "skip"  # Skip this file
-    DELETE_LOCAL = "delete_local"  # Backup-rename the Project-side file
-    DELETE_REMOTE = "delete_remote"  # Backup-rename the Hub-side file
+    ``TO_PROJECT`` と ``TO_HUB`` の値は ``--auto-sync`` に渡す文字列。
+    """
+
+    TO_PROJECT = "local"
+    TO_HUB = "remote"
+    DELETE_PROJECT = "delete_project"
+    DELETE_HUB = "delete_hub"
+    SKIP = "skip"
+
+
+@dataclass(frozen=True)
+class _Operation:
+    """1 つのファイルに 1 つの操作を当てはめたもの。"""
+
+    dry_run_message: str
+    done_message: str
+    apply: Callable[[], bool]
 
 
 class FileSyncer:
-    """Handles file synchronization between central repo and projects."""
+    """Hub とプロジェクトの差分を調べ、選んだ向きに反映する。"""
 
-    def __init__(
-        self,
-        config: Config,
-        include_init_only: bool = False,
-    ) -> None:
-        """Initialize the file syncer.
+    def __init__(self, hub: HubConfig, include_init_only: bool = False) -> None:
+        """同期の設定を受け取る。
 
         Args:
-        ----
-            config: Configuration instance
-            include_init_only: If True, sync init_only files even when they
-                already exist at the target. Related: Issue #6
+            hub: Hub の設定
+            include_init_only: init_only のファイルを、プロジェクトに既にあっても
+                同期の対象にするか
 
         """
-        self.config = config
+        self.hub = hub
         self.include_init_only = include_init_only
         self.console = Console()
         self.diff_viewer = DiffViewer()
-        # Backup version suffix shared by the whole sync session.
-        # Lazily fixed on first use (see _get_backup_timestamp).
         self._session_timestamp: Optional[str] = None
 
-    def _get_backup_timestamp(self) -> str:
-        """Return the backup timestamp for this sync session.
+    def sync_environment_set(
+        self,
+        env_set_name: str,
+        project_dir: Path,
+        auto_sync: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, int]:
+        """環境セットのすべてのツールを同期する。
 
-        The timestamp is fixed once per session (on first backup creation)
-        so that every backup produced by one sync run shares the same
-        ``.bak.<timestamp>`` suffix. This lets one suffix represent one
-        consistent "version" that the rollback command can restore as a
-        whole, instead of each file getting its own write-time timestamp.
+        Returns:
+            ``<環境セット>/<ツール>`` から、同期した件数への対応
+
         """
-        if self._session_timestamp is None:
-            self._session_timestamp = datetime.now().strftime(BACKUP_TIMESTAMP_FORMAT)
-        return self._session_timestamp
+        env_set = self.hub.environment_sets.get(env_set_name)
+        if env_set is None:
+            self.console.print(
+                f"[yellow]Environment set '{env_set_name}' not found[/yellow]"
+            )
+            return {}
+
+        self.console.print(
+            f"\n[bold magenta]Environment Set: {env_set_name}[/bold magenta]"
+        )
+        if env_set.description:
+            self.console.print(f"[dim]{env_set.description}[/dim]")
+
+        results = {}
+        for tool in env_set.tools.values():
+            self.console.print(f"\n[bold blue]Syncing {tool.name}...[/bold blue]")
+            results[f"{env_set_name}/{tool.name}"] = self.sync_tool(
+                tool, env_set_name, project_dir, auto_sync, dry_run
+            )
+        return results
 
     def sync_tool(
         self,
-        tool_name: str,
-        target_dir: Path,
+        tool: Tool,
+        env_set_name: str,
+        project_dir: Path,
         auto_sync: Optional[str] = None,
         dry_run: bool = False,
-        env_set: Optional[str] = None,
     ) -> int:
-        """Sync files for a specific tool.
+        """1 つのツールのファイルを同期し、同期した件数を返す。
 
         Args:
-        ----
-            tool_name: Name of the tool to sync
-            target_dir: Target directory (project directory)
-            auto_sync: Automatic sync direction ('local' or 'remote')
-            dry_run: If True, don't actually sync files
-            env_set: Environment set name
-
-        Returns:
-        -------
-            Number of files synced
+            tool: 同期するツール
+            env_set_name: ツールが属する環境セットの名前。表示に使う
+            project_dir: プロジェクトのディレクトリ
+            auto_sync: ``local`` か ``remote`` を渡すと、その向きで対話なしに同期する
+            dry_run: True ならファイルを書き換えない
 
         """
-        file_mapping = self.config.get_file_mapping(tool_name, target_dir, env_set)
-
-        # Skip init_only files whose targets already exist (Issue #6)
+        mapping = file_mapping(self.hub, tool, project_dir)
         if not self.include_init_only:
-            init_only_patterns = self.config.get_init_only_files(tool_name, env_set)
-            if init_only_patterns:
-                file_mapping = self._filter_init_only(file_mapping, init_only_patterns)
+            mapping = self._without_delivered_init_only(mapping, tool.init_only_sources)
 
-        if not file_mapping:
+        if not mapping:
             self.console.print(
-                f"[yellow]No files configured for tool: {tool_name}[/yellow]"
+                f"[yellow]No files configured for tool: {tool.name}[/yellow]"
             )
-            if env_set:
-                self.console.print(f"[dim]Environment set: {env_set}[/dim]")
+            self.console.print(f"[dim]Environment set: {env_set_name}[/dim]")
             return 0
 
-        differences = self._find_differences(file_mapping)
-
-        if not differences:
-            self.console.print(f"[green]All files for {tool_name} are in sync[/green]")
+        differing = self._find_differences(mapping)
+        if not differing:
+            self.console.print(f"[green]All files for {tool.name} are in sync[/green]")
             return 0
 
-        self.diff_viewer.display_summary(differences)
+        self.diff_viewer.display_summary([project for _hub, project in differing])
 
-        synced_count = 0
-        for source, target, has_diff in differences:
-            if has_diff:
-                if self._sync_file(source, target, auto_sync, dry_run):
-                    synced_count += 1
-
-        return synced_count
+        synced = 0
+        for hub_path, project_path in differing:
+            synced += self._sync_pair(hub_path, project_path, auto_sync, dry_run)
+        return synced
 
     def sync_file(
         self,
         file_name: str,
-        target_dir: Path,
+        project_dir: Path,
         auto_sync: Optional[str] = None,
         dry_run: bool = False,
-        env_set: Optional[str] = None,
+        env_set_name: Optional[str] = None,
     ) -> int:
-        """Sync a specific file by name.
+        """名前で指定したファイル 1 件だけを同期する。
 
-        Args:
-        ----
-            file_name: Name of the file to sync (e.g., '.gitignore')
-            target_dir: Target directory (project directory)
-            auto_sync: Automatic sync direction ('local' or 'remote')
-            dry_run: If True, don't actually sync files
-            env_set: Environment set name
+        ``env_set_name`` が None なら、Hub のすべての環境セットから探す。
 
         Returns:
-        -------
-            Number of files synced (0 or 1)
+            同期した件数。0 か 1
 
         """
-        # Get all file mappings across all tools
-        all_mappings: Dict[Path, Path] = {}
-        all_init_only_patterns: Set[str] = set()
-
-        if env_set:
-            env_sets = [env_set]
+        if env_set_name:
+            tools = list(self.hub.tools(env_set_name).values())
         else:
-            env_sets = self.config.get_environment_sets()
+            tools = [
+                tool
+                for env_set in self.hub.environment_sets.values()
+                for tool in env_set.tools.values()
+            ]
 
-        for set_name in env_sets:
-            tools = self.config.get_tools(set_name)
-            for tool_name in tools:
-                tool_mapping = self.config.get_file_mapping(
-                    tool_name, target_dir, set_name
-                )
-                all_mappings.update(tool_mapping)
-                all_init_only_patterns |= self.config.get_init_only_files(
-                    tool_name, set_name
-                )
+        mapping: Dict[Path, Path] = {}
+        init_only_sources: Set[str] = set()
+        for tool in tools:
+            mapping.update(file_mapping(self.hub, tool, project_dir))
+            init_only_sources |= tool.init_only_sources
+        if not self.include_init_only:
+            mapping = self._without_delivered_init_only(mapping, init_only_sources)
 
-        # Filter out init_only files whose targets already exist (Issue #6)
-        if not self.include_init_only and all_init_only_patterns:
-            all_mappings = self._filter_init_only(all_mappings, all_init_only_patterns)
+        matches = [
+            (hub_path, project_path)
+            for hub_path, project_path in mapping.items()
+            if project_path.name == file_name or str(project_path).endswith(file_name)
+        ]
 
-        # Find the specific file
-        matching_files = {}
-        for source, target in all_mappings.items():
-            if target.name == file_name or str(target).endswith(file_name):
-                matching_files[source] = target
-
-        if not matching_files:
+        if not matches:
             self.console.print(
                 f"[yellow]File '{file_name}' not found in any configured tools[/yellow]"
             )
             return 0
 
-        if len(matching_files) > 1:
+        if len(matches) > 1:
             self.console.print(
                 f"[yellow]Multiple matches found for '{file_name}':[/yellow]"
             )
-            for _source, target in matching_files.items():
-                self.console.print(f"  • {target}")
+            for _hub_path, project_path in matches:
+                self.console.print(f"  • {project_path}")
             self.console.print(
                 "[yellow]Please be more specific or use --tool option[/yellow]"
             )
             return 0
 
-        # Sync the single matching file
-        source, target = next(iter(matching_files.items()))
-
-        # Check if there are differences
-        has_diff = self.diff_viewer.compare_files(source, target)
-        if not has_diff:
+        ((hub_path, project_path),) = matches
+        if not self.diff_viewer.compare_files(hub_path, project_path):
             self.console.print(f"[green]File '{file_name}' is already in sync[/green]")
             return 0
 
         self.console.print(f"[bold]Syncing file: {file_name}[/bold]")
+        return int(self._sync_pair(hub_path, project_path, auto_sync, dry_run))
 
-        if self._sync_file(source, target, auto_sync, dry_run):
-            return 1
-
-        return 0
-
-    def sync_all_tools(
-        self,
-        target_dir: Path,
-        auto_sync: Optional[str] = None,
-        dry_run: bool = False,
-        env_set: Optional[str] = None,
-    ) -> Dict[str, int]:
-        """Sync files for all configured tools.
-
-        Args:
-        ----
-            target_dir: Target directory
-            auto_sync: Automatic sync direction
-            dry_run: If True, don't actually sync files
-            env_set: Environment set name. If None, syncs all sets.
-
-        Returns:
-        -------
-            Dictionary mapping tool names to number of files synced
-
-        """
-        results = {}
-
-        # Determine which environment sets to sync
-        if env_set:
-            env_config = self.config.get_environment_set(env_set)
-            if not env_config:
-                self.console.print(
-                    f"[yellow]Environment set '{env_set}' not found[/yellow]"
-                )
-                return results
-            env_sets = [env_set]
-        else:
-            env_sets = self.config.get_environment_sets()
-            if not env_sets:
-                self.console.print(
-                    "[yellow]No environment sets configured in config.yaml[/yellow]"
-                )
-                return results
-
-        for set_name in env_sets:
-            env_config = self.config.get_environment_set(set_name)
-            self.console.print(
-                f"\n[bold magenta]Environment Set: {set_name}[/bold magenta]"
-            )
-            if desc := env_config.get("description"):
-                self.console.print(f"[dim]{desc}[/dim]")
-
-            tools = self.config.get_tools(set_name)
-            for tool in tools:
-                self.console.print(f"\n[bold blue]Syncing {tool}...[/bold blue]")
-                results[f"{set_name}/{tool}"] = self.sync_tool(
-                    tool, target_dir, auto_sync, dry_run, set_name
-                )
-
-        return results
-
-    def _filter_init_only(
-        self,
-        file_mapping: Dict[Path, Path],
-        init_only_patterns: Set[str],
+    def _without_delivered_init_only(
+        self, mapping: Dict[Path, Path], init_only_sources: Set[str]
     ) -> Dict[Path, Path]:
-        """Remove init_only entries from file_mapping when target already exists.
+        """Init_only のファイルのうち、プロジェクトに既にあるものを対応から外す。
 
-        A file is considered init_only if any of the init_only_patterns is a
-        suffix of (or equals) its source path.  When the corresponding target
-        file already exists on disk, it is excluded from the returned mapping.
-
-        Related: Issue #6 - init_only delivery mode
+        Hub 側のパスが init_only の項目の ``source`` で終わるファイルを、init_only
+        として扱う。
         """
-        filtered: Dict[Path, Path] = {}
-        for source, target in file_mapping.items():
-            source_str = str(source)
-            is_init_only = any(source_str.endswith(p) for p in init_only_patterns)
-            if is_init_only and target.exists():
+        remaining: Dict[Path, Path] = {}
+        for hub_path, project_path in mapping.items():
+            is_init_only = any(
+                str(hub_path).endswith(source) for source in init_only_sources
+            )
+            if is_init_only and project_path.exists():
                 self.console.print(
                     f"[dim]Skipping init_only file (already exists): "
-                    f"{target.name}[/dim]"
+                    f"{project_path.name}[/dim]"
                 )
                 continue
-            filtered[source] = target
-        return filtered
+            remaining[hub_path] = project_path
+        return remaining
 
-    def _find_differences(
-        self, file_mapping: Dict[Path, Path]
-    ) -> List[Tuple[Path, Path, bool]]:
-        """Find files that have differences.
-
-        Args:
-        ----
-            file_mapping: Dictionary mapping source to target paths
-
-        Returns:
-        -------
-            List of (source, target, has_diff) tuples
-
-        """
-        differences = []
-
+    def _find_differences(self, mapping: Dict[Path, Path]) -> List[Tuple[Path, Path]]:
+        """内容が違うか、片側にしか無いファイルの組を返す。"""
+        differing = []
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
             console=self.console,
         ) as progress:
-            task = progress.add_task("Checking files...", total=len(file_mapping))
-
-            for source, target in file_mapping.items():
-                has_diff = self.diff_viewer.compare_files(source, target)
-                if has_diff:
-                    differences.append((source, target, has_diff))
+            task = progress.add_task("Checking files...", total=len(mapping))
+            for hub_path, project_path in mapping.items():
+                if self.diff_viewer.compare_files(hub_path, project_path):
+                    differing.append((hub_path, project_path))
                 progress.advance(task)
+        return differing
 
-        return differences
-
-    def _sync_file(
-        self, source: Path, target: Path, auto_sync: Optional[str], dry_run: bool
+    def _sync_pair(
+        self,
+        hub_path: Path,
+        project_path: Path,
+        auto_sync: Optional[str],
+        dry_run: bool,
     ) -> bool:
-        """Sync a single file.
-
-        Args:
-        ----
-            source: Source file path (central repo)
-            target: Target file path (project)
-            auto_sync: Automatic sync direction
-            dry_run: If True, don't actually sync
-
-        Returns:
-        -------
-            True if file was synced, False if skipped
-
-        """
-        self.console.print(f"\n[bold]File: {target.name}[/bold]")
-        self.diff_viewer.display_diff(source, target)
+        """1 組のファイルを同期する。スキップしたら False を返す。"""
+        self.console.print(f"\n[bold]File: {project_path.name}[/bold]")
+        self.diff_viewer.display_diff(hub_path, project_path)
 
         if auto_sync:
-            direction = auto_sync
+            action = SyncAction(auto_sync)
         else:
-            direction = self._prompt_sync_direction(source, target)
+            action = self._prompt_action(hub_path, project_path)
 
-        if direction == SyncDirection.SKIP:
+        if action is SyncAction.SKIP:
             self.console.print("[yellow]Skipping file[/yellow]")
             return False
 
-        if not dry_run:
-            synced = self._perform_sync(source, target, direction)
-            if synced:
-                if direction == SyncDirection.DELETE_LOCAL:
-                    self.console.print(
-                        f"[green]✓ Deleted Project-side {target.name} "
-                        f"(backup retained)[/green]"
-                    )
-                elif direction == SyncDirection.DELETE_REMOTE:
-                    self.console.print(
-                        f"[green]✓ Deleted Hub-side {source.name} "
-                        f"(backup retained)[/green]"
-                    )
-                else:
-                    self.console.print(f"[green]✓ Synced {target.name}[/green]")
-            return synced
-        else:
-            if direction == SyncDirection.TO_LOCAL:
-                self.console.print("[cyan]Would sync (dry run): Hub → Project[/cyan]")
-            elif direction == SyncDirection.TO_REMOTE:
-                self.console.print("[cyan]Would sync (dry run): Project → Hub[/cyan]")
-            elif direction == SyncDirection.DELETE_LOCAL:
-                self.console.print(
-                    f"[cyan]Would delete (dry run): Project-side "
-                    f"{target} (with backup)[/cyan]"
-                )
-            elif direction == SyncDirection.DELETE_REMOTE:
-                self.console.print(
-                    f"[cyan]Would delete (dry run): Hub-side "
-                    f"{source} (with backup)[/cyan]"
-                )
+        operation = self._operation(action, hub_path, project_path)
+        if dry_run:
+            self.console.print(operation.dry_run_message)
             return True
+        applied = operation.apply()
+        if applied:
+            self.console.print(operation.done_message)
+        return applied
 
-    def _prompt_sync_direction(self, source: Path, target: Path) -> str:
-        """Prompt user for sync direction.
+    def _operation(
+        self, action: SyncAction, hub_path: Path, project_path: Path
+    ) -> _Operation:
+        """操作ごとの、表示する文言と実行する処理。"""
+        synced = f"[green]✓ Synced {project_path.name}[/green]"
+        if action is SyncAction.TO_PROJECT:
+            return _Operation(
+                dry_run_message="[cyan]Would sync (dry run): Hub → Project[/cyan]",
+                done_message=synced,
+                apply=lambda: self._copy_file(hub_path, project_path),
+            )
+        if action is SyncAction.TO_HUB:
+            return _Operation(
+                dry_run_message="[cyan]Would sync (dry run): Project → Hub[/cyan]",
+                done_message=synced,
+                apply=lambda: self._copy_file(project_path, hub_path),
+            )
+        if action is SyncAction.DELETE_PROJECT:
+            return _Operation(
+                dry_run_message=(
+                    f"[cyan]Would delete (dry run): Project-side "
+                    f"{project_path} (with backup)[/cyan]"
+                ),
+                done_message=(
+                    f"[green]✓ Deleted Project-side {project_path.name} "
+                    f"(backup retained)[/green]"
+                ),
+                apply=lambda: self._delete_with_backup(project_path, side="Project"),
+            )
+        return _Operation(
+            dry_run_message=(
+                f"[cyan]Would delete (dry run): Hub-side "
+                f"{hub_path} (with backup)[/cyan]"
+            ),
+            done_message=(
+                f"[green]✓ Deleted Hub-side {hub_path.name} "
+                f"(backup retained)[/green]"
+            ),
+            apply=lambda: self._delete_with_backup(hub_path, side="Hub"),
+        )
 
-        Args:
-        ----
-            source: Source file path
-            target: Target file path
-
-        Returns:
-        -------
-            Sync direction (TO_LOCAL, TO_REMOTE, DELETE_LOCAL,
-            DELETE_REMOTE, or SKIP)
-
-        """
+    def _prompt_action(self, hub_path: Path, project_path: Path) -> SyncAction:
+        """操作を対話で選ばせる。"""
         choices = {
-            "p": ("Update [P]roject (Hub → Project)", SyncDirection.TO_LOCAL),
-            "h": ("Update [H]ub (Project → Hub)", SyncDirection.TO_REMOTE),
-            "s": ("[S]kip this file", SyncDirection.SKIP),
+            "p": ("Update [P]roject (Hub → Project)", SyncAction.TO_PROJECT),
+            "h": ("Update [H]ub (Project → Hub)", SyncAction.TO_HUB),
+            "s": ("[S]kip this file", SyncAction.SKIP),
             "d": ("[D]isplay full diff", None),
             "c": ("[C]hanges only (context diff)", None),
         }
 
-        # Issue #15: when one side is missing, "updating" the side that still
-        # has the file means deleting it (with backup) so both sides match.
-        # Reuse the familiar p/h keys instead of a separate key to keep the
-        # prompt simple.
-        source_missing = not source.exists()
-        target_missing = not target.exists()
-        if target_missing and not source_missing:
+        # 片側にしか無いファイルでは、残っている側を「更新」する操作が、その
+        # ファイルの削除になる。キーは増やさず、同じ p / h に割り当てる。
+        hub_missing = not hub_path.exists()
+        project_missing = not project_path.exists()
+        if project_missing and not hub_missing:
             choices["h"] = (
-                "Update [H]ub (Project → Hub): " "delete Hub-side file (with backup)",
-                SyncDirection.DELETE_REMOTE,
+                "Update [H]ub (Project → Hub): delete Hub-side file (with backup)",
+                SyncAction.DELETE_HUB,
             )
-        elif source_missing and not target_missing:
+        elif hub_missing and not project_missing:
             choices["p"] = (
                 "Update [P]roject (Hub → Project): "
                 "delete Project-side file (with backup)",
-                SyncDirection.DELETE_LOCAL,
+                SyncAction.DELETE_PROJECT,
             )
 
         while True:
-            # Repeat the full file paths right above the action prompt: with a
-            # large diff (or after re-displaying it via d/c) the header printed
-            # before the diff has scrolled away and the user can no longer
-            # tell which file the prompt refers to. Use a "select"-oriented
-            # heading (not "Comparing") since the user is about to choose an
-            # action here (Issue #13 follow-up).
-            # Skip the whole block when either side is missing: in that case
-            # there is no large diff to scroll past, and the "... does not
-            # exist" report just above already names both paths.
-            if not source_missing and not target_missing:
+            # 差分が長いと、差分の前に出したパスは画面の外へ流れている。選択の
+            # 直前にもう一度パスを出す。片側が無いときは差分が無く、直前の
+            # 「... does not exist」が両方のパスを示しているので出さない。
+            if not hub_missing and not project_missing:
                 self.console.print(
                     "\n[bold blue]Select sync direction for:[/bold blue]"
                 )
-                self.console.print(f"Hub: [green]{source}[/green]")
-                self.console.print(f"Project: [yellow]{target}[/yellow]")
+                self.console.print(f"Hub: [green]{hub_path}[/green]")
+                self.console.print(f"Project: [yellow]{project_path}[/yellow]")
             self.console.print("[bold cyan]Choose action:[/bold cyan]")
-            for _key, (desc, _) in choices.items():
-                self.console.print(f"  {desc}")
+            for description, _action in choices.values():
+                self.console.print(f"  {description}")
 
             choice = Prompt.ask(
-                f"Select [{'/'.join(choices.keys())}]",
-                choices=[key for key in choices.keys()],
+                f"Select [{'/'.join(choices)}]",
+                choices=list(choices),
                 default="s",
             ).lower()
 
-            _, action = choices[choice]
-
             if choice == "d":
-                # Show full diff and ask again
-                self.diff_viewer.display_diff(source, target, show_full=True)
-                continue
+                self.diff_viewer.display_diff(hub_path, project_path, show_full=True)
             elif choice == "c":
-                # Show context diff (changes only) and ask again
-                self.diff_viewer.display_diff(source, target, show_context=True)
-                continue
+                self.diff_viewer.display_diff(hub_path, project_path, show_context=True)
+            else:
+                return choices[choice][1]
 
-            return action
+    def _backup_timestamp(self) -> str:
+        """この同期で作るバックアップに付けるタイムスタンプ。
 
-    def _perform_sync(self, source: Path, target: Path, direction: str) -> bool:
-        """Perform the actual file sync.
-
-        Args:
-        ----
-            source: Source file path
-            target: Target file path
-            direction: Sync direction
-
-        Returns:
-        -------
-            True if file was synced, False if skipped
-
+        最初のバックアップを作るときに決め、同じ同期の間は同じ値を使う。
+        1 回の同期のバックアップが 1 つのバージョンになり、rollback でまとめて
+        戻せる。
         """
-        if direction == SyncDirection.TO_LOCAL:
-            # Hub → Project
-            return self._copy_file(source, target, create_backup=True)
-        elif direction == SyncDirection.TO_REMOTE:
-            # Project → Hub
-            return self._copy_file(target, source, create_backup=True)
-        elif direction == SyncDirection.DELETE_LOCAL:
-            return self._delete_with_backup(target, side="Project")
-        elif direction == SyncDirection.DELETE_REMOTE:
-            return self._delete_with_backup(source, side="Hub")
-        self.console.print(
-            f"[yellow]⚠ Skipped: unknown sync direction '{direction}'[/yellow]"
-        )
-        return False
+        if self._session_timestamp is None:
+            self._session_timestamp = datetime.now().strftime(BACKUP_TIMESTAMP_FORMAT)
+        return self._session_timestamp
 
     def _delete_with_backup(self, path: Path, side: str) -> bool:
-        """Rename a file to a timestamped .bak file after user confirmation.
+        """確認のうえ、ファイルをバックアップ名へ改名する。
 
-        Used when one side of a sync pair is missing and the user chooses to
-        drop the surviving file instead of propagating it. The file is not
-        permanently removed — it is renamed to ``<name>.bak.<timestamp>`` so
-        it can be recovered manually. Related: Issue #15.
+        ファイルは消さずに ``<名前>.bak.<タイムスタンプ>`` として残すので、
+        rollback で戻せる。
 
         Args:
-        ----
-            path: File to rename out.
-            side: Human-readable label ("Hub" or "Project") used in the
-                confirmation prompt and status messages.
+            path: 削除するファイル
+            side: 確認と表示に使う ``Hub`` か ``Project``
 
         Returns:
-        -------
-            True if the file was renamed, False if it was missing or the
-            user declined the confirmation.
+            改名したら True。ファイルが無いか、確認を断られたら False
 
         """
         if not path.exists():
@@ -513,48 +387,33 @@ class FileSyncer:
             )
             return False
 
-        if not Confirm.ask(
-            f"Delete the {side}-side file? ({path})",
-            default=False,
-        ):
+        if not Confirm.ask(f"Delete the {side}-side file? ({path})", default=False):
             self.console.print("[yellow]Deletion cancelled[/yellow]")
             return False
 
-        backup_path = make_backup_path(path, self._get_backup_timestamp())
+        backup_path = make_backup_path(path, self._backup_timestamp())
         path.rename(backup_path)
         self.console.print(f"[dim]Renamed {path.name} → {backup_path.name}[/dim]")
         return True
 
-    def _copy_file(self, src: Path, dst: Path, create_backup: bool = True) -> bool:
-        """Copy file with optional backup.
-
-        Args:
-        ----
-            src: Source file
-            dst: Destination file
-            create_backup: If True, create backup of destination
+    def _copy_file(self, src: Path, dst: Path) -> bool:
+        """``src`` を ``dst`` へコピーする。``dst`` があればバックアップを残す。
 
         Returns:
-        -------
-            True if file was copied, False if skipped
+            コピーしたら True。``src`` が無ければ False
 
         """
-        # Skip if source file does not exist
         if not src.exists():
             self.console.print(
                 f"[yellow]⚠ Skipped: source file does not exist: {src}[/yellow]"
             )
             return False
 
-        # Create timestamped backup if destination exists
-        if create_backup and dst.exists():
-            backup_path = make_backup_path(dst, self._get_backup_timestamp())
+        if dst.exists():
+            backup_path = make_backup_path(dst, self._backup_timestamp())
             shutil.copy2(dst, backup_path)
             self.console.print(f"[dim]Created backup: {backup_path}[/dim]")
 
-        # Ensure destination directory exists
         dst.parent.mkdir(parents=True, exist_ok=True)
-
-        # Copy file
         shutil.copy2(src, dst)
         return True

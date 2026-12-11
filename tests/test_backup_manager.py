@@ -3,9 +3,8 @@
 Covers:
 - Backup naming helpers (make_backup_path / original_path)
 - BackupManager.find_backups grouping by timestamp (= version)
-- BackupManager.clean (dry-run and actual deletion)
+- BackupManager.clean
 - BackupManager.rollback (restore, displaced-file backup, deleted-file revival)
-- Session-level timestamp in FileSyncer (one sync run = one version suffix)
 - clean / rollback CLI commands via CliRunner
 """
 
@@ -24,7 +23,6 @@ from dotconfig_hub.backup import (
     original_path,
 )
 from dotconfig_hub.cli import clean, rollback
-from dotconfig_hub.sync import FileSyncer
 
 
 @pytest.fixture
@@ -197,30 +195,6 @@ class TestRollback:
         assert len(restored) == 2
         assert (temp_dir / "a.txt").read_text() == "a-old"
         assert (temp_dir / "b.txt").read_text() == "b-old"
-
-
-class TestSessionTimestamp:
-    """Backups within one sync session share a single version suffix."""
-
-    def test_copy_file_shares_suffix_within_session(self, temp_dir: Path) -> None:
-        """Two backups created in one session get the same timestamp."""
-        syncer = FileSyncer.__new__(FileSyncer)
-        from rich.console import Console
-
-        syncer.console = Console()
-        syncer._session_timestamp = None
-
-        for name in ("a.txt", "b.txt"):
-            (temp_dir / f"src_{name}").write_text("new")
-            (temp_dir / name).write_text("old")
-
-        syncer._copy_file(temp_dir / "src_a.txt", temp_dir / "a.txt")
-        syncer._copy_file(temp_dir / "src_b.txt", temp_dir / "b.txt")
-
-        backups = BackupManager(temp_dir).find_backups()
-        assert len(backups) == 1
-        (paths,) = backups.values()
-        assert len(paths) == 2
 
 
 class TestCleanCommand:

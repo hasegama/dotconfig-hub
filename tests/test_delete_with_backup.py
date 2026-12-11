@@ -1,272 +1,166 @@
-"""Tests for delete-with-backup during sync (Issue #15).
+"""片側にしか無いファイルを、バックアップを残して削除する動作。
 
-Covers:
-- _delete_with_backup confirmation, success, and skip behavior
-- _prompt_sync_direction surfacing the delete option only when one side
-  of the pair is missing
-- _perform_sync dispatch for DELETE_LOCAL / DELETE_REMOTE
-- _sync_file dry-run messaging for delete directions
+片側にしか無いファイルでは、残っている側を「更新」する操作（``p`` か ``h``）が、
+そのファイルの削除になる。削除は ``<名前>.bak.<タイムスタンプ>`` への改名で、
+ファイルの内容は残る。
 """
 
-import tempfile
-from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from typing import List
+from unittest.mock import MagicMock, patch
 
-import pytest
+from support import ENV_SET, single_tool, write_files
 
-from dotconfig_hub.sync import FileSyncer, SyncDirection
+from dotconfig_hub.hub_config import HubConfig, Tool
+from dotconfig_hub.sync import FileSyncer
 
-
-@pytest.fixture
-def temp_dir() -> Generator[Path, None, None]:
-    """Create a temporary directory for test files."""
-    with tempfile.TemporaryDirectory() as d:
-        yield Path(d)
+NOW = datetime(2026, 4, 7, 12, 34, 56)
 
 
-@pytest.fixture
-def syncer() -> FileSyncer:
-    """Create a FileSyncer bypassing the config-dependent __init__."""
-    return FileSyncer.__new__(FileSyncer)
+def _sync_answering(
+    hub: HubConfig,
+    tool: Tool,
+    project_dir: Path,
+    key: str,
+    confirm: bool = True,
+    dry_run: bool = False,
+) -> int:
+    """操作の選択に ``key``、削除の確認に ``confirm`` と答えて同期する。"""
+    with (
+        patch("dotconfig_hub.sync.Prompt.ask", return_value=key),
+        patch("dotconfig_hub.sync.Confirm.ask", return_value=confirm),
+        patch("dotconfig_hub.sync.datetime") as fake_datetime,
+    ):
+        fake_datetime.now.return_value = NOW
+        return FileSyncer(hub).sync_tool(tool, ENV_SET, project_dir, dry_run=dry_run)
 
 
-@pytest.fixture(autouse=True)
-def _setup_syncer(syncer: FileSyncer) -> None:
-    """Attach a Console and DiffViewer so print/diff calls don't fail."""
-    from rich.console import Console
-
-    from dotconfig_hub.diff import DiffViewer
-
-    syncer.console = Console()
-    syncer.diff_viewer = DiffViewer()
-    # Normally set in __init__ (skipped here via __new__); the backup
-    # timestamp is fixed per sync session and lazily initialized.
-    syncer._session_timestamp = None
+def _files(directory: Path) -> List[str]:
+    """ディレクトリ直下のファイル名。名前の順。"""
+    return sorted(path.name for path in directory.iterdir())
 
 
-class TestDeleteWithBackup:
-    """Test FileSyncer._delete_with_backup."""
+class TestProjectOnlyFile:
+    """プロジェクト側にしか無いファイル。"""
 
-    def test_renames_existing_file_to_timestamped_bak(
-        self, syncer: FileSyncer, temp_dir: Path
+    def test_p_renames_project_file_to_backup(
+        self, hub_dir: Path, project_dir: Path
     ) -> None:
-        """File is renamed to .bak.<timestamp> on user confirmation."""
-        path = temp_dir / "ruff.toml"
-        path.write_text("line-length = 88\n")
+        """``p`` で確認に応じると、プロジェクト側のファイルがバックアップ名になる。"""
+        write_files(project_dir, {"ruff.toml": "line-length = 88\n"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
 
-        fake_now = datetime(2026, 4, 7, 12, 34, 56)
+        synced = _sync_answering(hub, tool, project_dir, "p")
+
+        assert synced == 1
+        assert _files(project_dir) == ["ruff.toml.bak.20260407_123456"]
+        backup = project_dir / "ruff.toml.bak.20260407_123456"
+        assert backup.read_text() == "line-length = 88\n"
+        assert _files(hub_dir) == []
+
+    def test_dotfile_gets_backup_suffix(self, hub_dir: Path, project_dir: Path) -> None:
+        """ドットファイルも、名前の後ろにバックアップの接尾辞が付く。"""
+        write_files(project_dir, {".gitignore": "*.pyc\n"})
+        hub, tool = single_tool(hub_dir, [".gitignore"])
+
+        _sync_answering(hub, tool, project_dir, "p")
+
+        assert _files(project_dir) == [".gitignore.bak.20260407_123456"]
+
+    def test_declined_confirmation_keeps_file(
+        self, hub_dir: Path, project_dir: Path
+    ) -> None:
+        """確認を断ると、ファイルは変わらず、同期した件数にも数えない。"""
+        write_files(project_dir, {"ruff.toml": "contents"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
+
+        synced = _sync_answering(hub, tool, project_dir, "p", confirm=False)
+
+        assert synced == 0
+        assert _files(project_dir) == ["ruff.toml"]
+        assert (project_dir / "ruff.toml").read_text() == "contents"
+
+    def test_h_copies_file_to_hub(self, hub_dir: Path, project_dir: Path) -> None:
+        """``h`` は削除ではなく、プロジェクトから Hub へのコピーのまま。"""
+        write_files(project_dir, {"ruff.toml": "contents"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
+
+        synced = _sync_answering(hub, tool, project_dir, "h")
+
+        assert synced == 1
+        assert (hub_dir / "ruff.toml").read_text() == "contents"
+        assert _files(project_dir) == ["ruff.toml"]
+
+    def test_dry_run_keeps_file(self, hub_dir: Path, project_dir: Path) -> None:
+        """Dry run では、削除を選んでもファイルは変わらない。"""
+        write_files(project_dir, {"ruff.toml": "keep me"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
+
+        synced = _sync_answering(hub, tool, project_dir, "p", dry_run=True)
+
+        assert synced == 1
+        assert _files(project_dir) == ["ruff.toml"]
+        assert (project_dir / "ruff.toml").read_text() == "keep me"
+
+    def test_file_removed_while_prompting_is_skipped(
+        self, hub_dir: Path, project_dir: Path
+    ) -> None:
+        """選択を待つ間にファイルが消えていたら、確認を出さずにスキップする。"""
+        write_files(project_dir, {"ruff.toml": "contents"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
+
+        def remove_then_choose_p(*_args: object, **_kwargs: object) -> str:
+            (project_dir / "ruff.toml").unlink()
+            return "p"
+
+        confirm = MagicMock()
         with (
-            patch("dotconfig_hub.sync.Confirm.ask", return_value=True),
-            patch("dotconfig_hub.sync.datetime") as mock_dt,
+            patch("dotconfig_hub.sync.Prompt.ask", side_effect=remove_then_choose_p),
+            patch("dotconfig_hub.sync.Confirm.ask", confirm),
         ):
-            mock_dt.now.return_value = fake_now
-            mock_dt.fromtimestamp = datetime.fromtimestamp
-            result = syncer._delete_with_backup(path, side="Project")
+            synced = FileSyncer(hub).sync_tool(tool, ENV_SET, project_dir)
 
-        assert result is True
-        assert not path.exists()
-        expected = temp_dir / "ruff.toml.bak.20260407_123456"
-        assert expected.exists()
-        assert expected.read_text() == "line-length = 88\n"
+        assert synced == 0
+        confirm.assert_not_called()
+        assert _files(project_dir) == []
 
-    def test_dotfile_renamed_with_bak_suffix(
-        self, syncer: FileSyncer, temp_dir: Path
+
+class TestHubOnlyFile:
+    """Hub 側にしか無いファイル。"""
+
+    def test_h_renames_hub_file_to_backup(
+        self, hub_dir: Path, project_dir: Path
     ) -> None:
-        """A dotfile like .gitignore gets a .bak.<timestamp> suffix appended."""
-        path = temp_dir / ".gitignore"
-        path.write_text("*.pyc\n")
+        """``h`` で確認に応じると、Hub 側のファイルがバックアップ名になる。"""
+        write_files(hub_dir, {"ruff.toml": "hub-only"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
 
-        fake_now = datetime(2026, 4, 7, 12, 34, 56)
-        with (
-            patch("dotconfig_hub.sync.Confirm.ask", return_value=True),
-            patch("dotconfig_hub.sync.datetime") as mock_dt,
-        ):
-            mock_dt.now.return_value = fake_now
-            mock_dt.fromtimestamp = datetime.fromtimestamp
-            assert syncer._delete_with_backup(path, side="Hub") is True
+        synced = _sync_answering(hub, tool, project_dir, "h")
 
-        assert (temp_dir / ".gitignore.bak.20260407_123456").exists()
-        assert not path.exists()
+        assert synced == 1
+        assert _files(hub_dir) == ["ruff.toml.bak.20260407_123456"]
+        assert (hub_dir / "ruff.toml.bak.20260407_123456").read_text() == "hub-only"
+        assert _files(project_dir) == []
 
-    def test_skip_when_user_declines(self, syncer: FileSyncer, temp_dir: Path) -> None:
-        """File is left untouched when the user declines the confirmation."""
-        path = temp_dir / "ruff.toml"
-        path.write_text("contents")
+    def test_p_copies_file_to_project(self, hub_dir: Path, project_dir: Path) -> None:
+        """``p`` は削除ではなく、Hub からプロジェクトへのコピーのまま。"""
+        write_files(hub_dir, {"ruff.toml": "hub-only"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
 
-        with patch("dotconfig_hub.sync.Confirm.ask", return_value=False):
-            result = syncer._delete_with_backup(path, side="Project")
+        synced = _sync_answering(hub, tool, project_dir, "p")
 
-        assert result is False
-        assert path.exists()
-        assert path.read_text() == "contents"
-        bak_files = [f for f in temp_dir.iterdir() if ".bak." in f.name]
-        assert bak_files == []
+        assert synced == 1
+        assert (project_dir / "ruff.toml").read_text() == "hub-only"
+        assert _files(hub_dir) == ["ruff.toml"]
 
-    def test_skip_when_path_missing(self, syncer: FileSyncer, temp_dir: Path) -> None:
-        """Returns False when the file to delete does not exist."""
-        path = temp_dir / "missing.toml"
+    def test_dry_run_keeps_file(self, hub_dir: Path, project_dir: Path) -> None:
+        """Dry run では、削除を選んでもファイルは変わらない。"""
+        write_files(hub_dir, {"ruff.toml": "keep me"})
+        hub, tool = single_tool(hub_dir, ["ruff.toml"])
 
-        with patch("dotconfig_hub.sync.Confirm.ask") as mock_confirm:
-            result = syncer._delete_with_backup(path, side="Hub")
+        synced = _sync_answering(hub, tool, project_dir, "h", dry_run=True)
 
-        assert result is False
-        # No confirmation should be asked when the path is missing.
-        mock_confirm.assert_not_called()
-
-
-class TestPromptOffersDeleteOption:
-    """When one side is missing, p/h switch to delete-with-backup actions."""
-
-    def test_copy_actions_when_both_files_exist(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """p/h keep their copy semantics when both sides exist."""
-        source = temp_dir / "hub.txt"
-        target = temp_dir / "proj.txt"
-        source.write_text("a")
-        target.write_text("b")
-
-        with patch("dotconfig_hub.sync.Prompt.ask", return_value="p") as mock_ask:
-            direction = syncer._prompt_sync_direction(source, target)
-
-        choices = mock_ask.call_args.kwargs["choices"]
-        assert "x" not in choices
-        assert direction == SyncDirection.TO_LOCAL
-
-    def test_h_deletes_hub_side_when_target_missing(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """When the Project side is missing, 'h' deletes the Hub side."""
-        source = temp_dir / "hub.txt"
-        target = temp_dir / "proj.txt"
-        source.write_text("a")  # Hub exists
-        # target intentionally missing
-
-        with patch("dotconfig_hub.sync.Prompt.ask", return_value="h") as mock_ask:
-            direction = syncer._prompt_sync_direction(source, target)
-
-        assert "x" not in mock_ask.call_args.kwargs["choices"]
-        assert direction == SyncDirection.DELETE_REMOTE
-
-    def test_p_deletes_project_side_when_source_missing(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """When the Hub side is missing, 'p' deletes the Project side."""
-        source = temp_dir / "hub.txt"
-        target = temp_dir / "proj.txt"
-        target.write_text("b")  # Project exists
-        # source intentionally missing
-
-        with patch("dotconfig_hub.sync.Prompt.ask", return_value="p") as mock_ask:
-            direction = syncer._prompt_sync_direction(source, target)
-
-        assert "x" not in mock_ask.call_args.kwargs["choices"]
-        assert direction == SyncDirection.DELETE_LOCAL
-
-    def test_p_still_copies_when_target_missing(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """When only the Project side is missing, 'p' still copies Hub → Project."""
-        source = temp_dir / "hub.txt"
-        target = temp_dir / "proj.txt"
-        source.write_text("a")  # Hub exists
-        # target intentionally missing
-
-        with patch("dotconfig_hub.sync.Prompt.ask", return_value="p"):
-            direction = syncer._prompt_sync_direction(source, target)
-
-        assert direction == SyncDirection.TO_LOCAL
-
-
-class TestPerformSyncDeleteDispatch:
-    """_perform_sync should route DELETE_LOCAL / DELETE_REMOTE correctly."""
-
-    def test_delete_local_renames_target(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """DELETE_LOCAL backs up the project-side (target) file."""
-        source = temp_dir / "hub.txt"  # not created — Hub side missing
-        target = temp_dir / "proj.txt"
-        target.write_text("project-only")
-
-        with patch("dotconfig_hub.sync.Confirm.ask", return_value=True):
-            result = syncer._perform_sync(source, target, SyncDirection.DELETE_LOCAL)
-
-        assert result is True
-        assert not target.exists()
-        bak_files = [f for f in temp_dir.iterdir() if ".bak." in f.name]
-        assert len(bak_files) == 1
-        assert bak_files[0].name.startswith("proj.txt.bak.")
-        assert bak_files[0].read_text() == "project-only"
-
-    def test_delete_remote_renames_source(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """DELETE_REMOTE backs up the hub-side (source) file."""
-        source = temp_dir / "hub.txt"
-        source.write_text("hub-only")
-        target = temp_dir / "proj.txt"  # not created — Project side missing
-
-        with patch("dotconfig_hub.sync.Confirm.ask", return_value=True):
-            result = syncer._perform_sync(source, target, SyncDirection.DELETE_REMOTE)
-
-        assert result is True
-        assert not source.exists()
-        bak_files = [f for f in temp_dir.iterdir() if ".bak." in f.name]
-        assert len(bak_files) == 1
-        assert bak_files[0].name.startswith("hub.txt.bak.")
-        assert bak_files[0].read_text() == "hub-only"
-
-
-class TestSyncFileDryRunDelete:
-    """Dry-run should not touch files for delete directions."""
-
-    def test_dry_run_delete_local_does_not_modify(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """Dry-run for DELETE_LOCAL leaves the project file in place."""
-        source = temp_dir / "hub.txt"  # Hub missing
-        target = temp_dir / "proj.txt"
-        target.write_text("keep me")
-
-        with (
-            patch.object(
-                syncer,
-                "_prompt_sync_direction",
-                return_value=SyncDirection.DELETE_LOCAL,
-            ),
-            patch.object(syncer.diff_viewer, "display_diff"),
-        ):
-            result = syncer._sync_file(source, target, auto_sync=None, dry_run=True)
-
-        assert result is True
-        assert target.exists()
-        assert target.read_text() == "keep me"
-        bak_files = [f for f in temp_dir.iterdir() if ".bak." in f.name]
-        assert bak_files == []
-
-    def test_dry_run_delete_remote_does_not_modify(
-        self, syncer: FileSyncer, temp_dir: Path
-    ) -> None:
-        """Dry-run for DELETE_REMOTE leaves the hub file in place."""
-        source = temp_dir / "hub.txt"
-        source.write_text("keep me")
-        target = temp_dir / "proj.txt"  # Project missing
-
-        with (
-            patch.object(
-                syncer,
-                "_prompt_sync_direction",
-                return_value=SyncDirection.DELETE_REMOTE,
-            ),
-            patch.object(syncer.diff_viewer, "display_diff"),
-        ):
-            result = syncer._sync_file(source, target, auto_sync=None, dry_run=True)
-
-        assert result is True
-        assert source.exists()
-        assert source.read_text() == "keep me"
-        bak_files = [f for f in temp_dir.iterdir() if ".bak." in f.name]
-        assert bak_files == []
+        assert synced == 1
+        assert _files(hub_dir) == ["ruff.toml"]
+        assert (hub_dir / "ruff.toml").read_text() == "keep me"

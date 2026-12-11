@@ -7,7 +7,7 @@ from typing import Any, Dict, List
 
 import yaml
 
-from .utils import to_home_relative_str
+from .paths import to_home_relative_str
 
 logger = logging.getLogger(__name__)
 
