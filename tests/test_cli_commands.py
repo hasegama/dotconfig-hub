@@ -4,12 +4,15 @@
 実行後のファイルの状態を確かめる。
 """
 
+from datetime import datetime, timedelta
+from itertools import count
 from pathlib import Path
 from typing import List
+from unittest.mock import patch
 
 import pytest
 import yaml
-from support import HUB_FILES, Run, write_files
+from support import HUB_FILES, Run, names, write_files
 
 
 def active_sets(project: Path) -> List[str]:
@@ -249,16 +252,25 @@ class TestSync:
     def test_one_run_shares_one_backup_version(
         self, hub: Path, initialized: Path, run: Run
     ) -> None:
-        """1 回の sync で作るバックアップは、同じバージョンになる。"""
+        """1 回の sync のバックアップは、ツールをまたいでも同じバージョンになる。
+
+        時計は読むたびに 1 秒進む。
+        """
         run("sync", "--auto-sync", "local")
         (hub / "full" / "README.md").write_text("# Full v2\n")
-        (hub / "full" / "docs" / "a.md").write_text("doc a v2\n")
+        (hub / "full" / ".vscode" / "settings.json").write_text('{"a": 2}\n')
+        start = datetime(2026, 4, 7, 12, 0, 0)
 
-        run("sync", "--auto-sync", "local")
+        with patch("dotconfig_hub.sync.datetime") as clock:
+            clock.now.side_effect = (start + timedelta(seconds=n) for n in count())
+            run("sync", "--auto-sync", "local")
 
-        (readme_backup,) = backups_of(initialized / "README.md")
-        (doc_backup,) = backups_of(initialized / "docs" / "a.md")
-        assert readme_backup.suffix == doc_backup.suffix
+        assert names(backups_of(initialized / "README.md")) == {
+            "README.md.bak.20260407_120000"
+        }
+        assert names(backups_of(initialized / ".vscode" / "settings.json")) == {
+            "settings.json.bak.20260407_120000"
+        }
 
     @pytest.mark.parametrize(
         ("key", "hub_content", "project_content"),

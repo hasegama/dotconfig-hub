@@ -388,12 +388,26 @@ class TestRename:
             hub_dir / "hub.mcp.json": project_dir / ".mcp.json"
         }
 
+    @pytest.mark.parametrize("glob_first", [True, False])
+    def test_hub_file_named_like_the_target_is_left_out(
+        self, hub_dir: Path, project_dir: Path, glob_first: bool
+    ) -> None:
+        """Hub に ``target`` と同じ名前のファイルがあっても、その名前は改名の組が使う。"""
+        write_files(hub_dir, {".gitignore.hub": "", ".gitignore": ""})
+        hub, tool = single_tool(
+            hub_dir, [".git*", RENAME] if glob_first else [RENAME, ".git*"]
+        )
+
+        assert file_mapping(hub, tool, project_dir) == {
+            hub_dir / ".gitignore.hub": project_dir / ".gitignore"
+        }
+
 
 def test_hub_files_are_keyed_by_project_side_path(hub_dir: Path) -> None:
     """環境セットの比較に使う一覧は、同じ規則で選び、プロジェクト側のパスをキーにする。
 
-    バックアップと除外されるファイルは外れ、否定パターンが効き、改名する
-    ファイルのキーは ``target`` になる。
+    除外されるファイルは外れ、否定パターンが効き、改名するファイルのキーは
+    ``target`` になる。バックアップは ``include_backup_files`` を付けても外れる。
     """
     write_files(
         hub_dir,
@@ -405,7 +419,11 @@ def test_hub_files_are_keyed_by_project_side_path(hub_dir: Path) -> None:
             ".gitignore.hub": "",
         },
     )
-    hub, tool = single_tool(hub_dir, ["configs/*", "!configs/local.toml", RENAME])
+    hub, tool = single_tool(
+        hub_dir,
+        ["configs/*", "!configs/local.toml", RENAME],
+        include_backup_files=True,
+    )
 
     assert hub_files_by_project_name(hub, tool) == {
         "configs/base.toml": hub_dir / "configs/base.toml",

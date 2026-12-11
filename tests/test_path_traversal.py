@@ -97,6 +97,8 @@ class TestFileMappingConfinement:
         hub, tool = _config(workspace, ["../../home/.ssh/id_ed25519"])
         with pytest.raises(UnsafePathError):
             file_mapping(hub, tool, _project(workspace))
+        with pytest.raises(UnsafePathError):
+            hub_files_by_project_name(hub, tool)
 
     def test_project_dir_outside_hub_is_rejected(self, workspace: Path) -> None:
         """Project dir outside hub is rejected."""
@@ -146,6 +148,8 @@ class TestSymlinkConfinement:
         hub, tool = _config(workspace, [".vscode/leak"])
         with pytest.raises(UnsafePathError):
             file_mapping(hub, tool, _project(workspace))
+        with pytest.raises(UnsafePathError):
+            hub_files_by_project_name(hub, tool)
 
     def test_glob_skips_symlinks_pointing_outside(self, workspace: Path) -> None:
         """Glob skips symlinks pointing outside."""

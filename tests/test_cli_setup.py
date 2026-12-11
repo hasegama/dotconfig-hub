@@ -197,17 +197,49 @@ class TestGlobalConfig:
         assert config["templates_source"] == hub
         assert config["active_environment_sets"] == ["mini"]
 
+    @pytest.mark.parametrize(
+        ("answers", "expected_sets"),
+        [("\n\n", ["mini"]), ("\ny\nfull\n", ["full"])],
+        ids=["keep both", "change the sets"],
+    )
     def test_existing_values_are_kept_unless_changed(
-        self, hub: Path, project: Path, run: Run, global_config_path: Path
+        self,
+        hub: Path,
+        project: Path,
+        run: Run,
+        global_config_path: Path,
+        answers: str,
+        expected_sets: List[str],
     ) -> None:
         """既にある値を 1 つずつ示す。既定の答えは、その値を残す。"""
         write_global_config(global_config_path, hub, ["mini"])
 
-        run("global-config", input="\ny\nfull\n")
+        result = run("global-config", input=answers)
 
+        assert result.exit_code == 0
         config = saved(global_config_path)
         assert config["templates_source"] == hub
-        assert config["active_environment_sets"] == ["full"]
+        assert config["active_environment_sets"] == expected_sets
+
+    def test_declining_to_retry_a_wrong_path_cancels(
+        self, hub: Path, project: Path, run: Run, global_config_path: Path
+    ) -> None:
+        """存在しないパスを入れ、やり直しを断ると、何も保存せずに終わる。"""
+        result = run("global-config", input=f"{hub}/missing\nn\n")
+
+        assert result.exception is None
+        assert "Global config cancelled" in result.output
+        assert not global_config_path.exists()
+
+    def test_directory_without_config_yaml_is_refused(
+        self, hub_dir: Path, project: Path, run: Run, global_config_path: Path
+    ) -> None:
+        """config.yaml の無いディレクトリは、そう示して何も保存しない。"""
+        result = run("global-config", "--templates-dir", str(hub_dir))
+
+        assert result.exception is None
+        assert "config.yaml not found" in result.output
+        assert not global_config_path.exists()
 
     def test_unknown_environment_set_is_refused(
         self, hub: Path, project: Path, run: Run, global_config_path: Path

@@ -196,18 +196,45 @@ class TestFileOnOneSide:
         assert tree(project_dir) == {}
 
 
-def test_init_only_file_with_rename_is_not_overwritten(
-    hub_dir: Path, project_dir: Path
-) -> None:
-    """改名する ``init_only`` のファイルは、プロジェクトに ``target`` の名前であれば届けない。"""
-    write_files(hub_dir, {".gitignore.hub": "hub\n"})
-    write_files(project_dir, {".gitignore": "project\n"})
-    hub, tool = single_tool(
-        hub_dir,
-        [{"source": ".gitignore.hub", "target": ".gitignore", "init_only": True}],
+class TestInitOnly:
+    """``init_only`` のファイルは、プロジェクトに無いときだけ届ける。"""
+
+    @pytest.mark.parametrize(
+        ("hub_name", "entry"),
+        [
+            (".gitignore", {"source": ".gitignore", "init_only": True}),
+            (".gitignore", {"path": ".gitignore", "init_only": True}),
+            (
+                ".gitignore.hub",
+                {"source": ".gitignore.hub", "target": ".gitignore", "init_only": True},
+            ),
+        ],
+        ids=["source", "path", "rename"],
     )
+    def test_file_already_in_the_project_is_not_overwritten(
+        self, hub_dir: Path, project_dir: Path, hub_name: str, entry: Dict[str, object]
+    ) -> None:
+        """プロジェクトに既にあれば届けない。改名する項目は ``target`` の名前で見る。"""
+        write_files(hub_dir, {hub_name: "hub\n"})
+        write_files(project_dir, {".gitignore": "project\n"})
+        hub, tool = single_tool(hub_dir, [entry])
 
-    synced = sync(hub, tool, project_dir, "local")
+        synced = sync(hub, tool, project_dir, "local")
 
-    assert synced == 0
-    assert tree(project_dir) == {".gitignore": "project\n"}
+        assert synced == 0
+        assert tree(project_dir) == {".gitignore": "project\n"}
+
+    def test_init_only_on_a_negation_is_ignored(
+        self, hub_dir: Path, project_dir: Path
+    ) -> None:
+        """否定パターンに付けた ``init_only`` は、同じ名前のほかのファイルに及ばない。"""
+        write_files(hub_dir, {"sub/local.toml": "hub\n"})
+        write_files(project_dir, {"sub/local.toml": "project\n"})
+        hub, tool = single_tool(
+            hub_dir, ["**/*.toml", {"source": "!local.toml", "init_only": True}]
+        )
+
+        synced = sync(hub, tool, project_dir, "local")
+
+        assert synced == 1
+        assert (project_dir / "sub/local.toml").read_text() == "hub\n"
