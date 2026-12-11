@@ -531,7 +531,7 @@ def sync(
     target_directory = Path.cwd()
     project_mapping = ProjectMapping(project_config.get_templates_source())
     # --all: include init_only files even if target exists
-    syncer = FileSyncer(cfg, project_mapping, include_init_only=sync_all)
+    syncer = FileSyncer(cfg, include_init_only=sync_all)
 
     active_env_sets = project_config.get_active_environment_sets()
     if env_set:
@@ -595,7 +595,6 @@ def sync(
         # Update project mapping after successful sync
         if not dry_run and any(count > 0 for count in all_results.values()):
             project_mapping.add_project(target_directory, active_env_sets)
-            project_mapping.update_last_synced(target_directory)
             project_mapping.save_mapping()
             console.print("\n[dim]Updated project mapping[/dim]")
 

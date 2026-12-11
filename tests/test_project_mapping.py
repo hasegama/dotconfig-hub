@@ -2,7 +2,6 @@
 
 import tempfile
 from collections.abc import Generator
-from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -17,48 +16,38 @@ def temp_templates_dir() -> Generator[Path]:
         yield Path(temp_dir)
 
 
-def test_project_mapping_initialization(temp_templates_dir: Path) -> None:
-    """Test ProjectMapping initialization."""
+def test_new_mapping_has_no_projects(temp_templates_dir: Path) -> None:
+    """A hub without project_mapping.yaml tracks no projects."""
     mapping = ProjectMapping(temp_templates_dir)
 
-    assert mapping.templates_dir == temp_templates_dir
-    assert mapping.mapping_path == temp_templates_dir / "project_mapping.yaml"
-    assert mapping.mapping_data == {"projects": {}}
+    assert mapping.get_all_projects() == {}
 
 
-def test_add_and_get_project(temp_templates_dir: Path) -> None:
-    """Test adding and retrieving projects."""
+def test_add_project_records_sets_and_sync_time(temp_templates_dir: Path) -> None:
+    """A tracked project keeps its environment sets and a sync timestamp."""
     mapping = ProjectMapping(temp_templates_dir)
-
-    # Add a project
-    project_path = Path("/home/user/my-project")
     env_sets = ["my_project_init_template", "python_dev"]
-    mapping.add_project(project_path, env_sets)
 
-    # Get project info
-    info = mapping.get_project_info(project_path)
-    assert info is not None
+    mapping.add_project(Path("/srv/my-project"), env_sets)
+
+    info = mapping.get_all_projects()["/srv/my-project"]
     assert info["environment_sets"] == env_sets
     assert "last_synced" in info
 
-    # Test normalization - should find the same project
-    absolute_path = project_path.resolve()
-    info2 = mapping.get_project_info(absolute_path)
-    assert info2 == info
 
-
-def test_remove_project(temp_templates_dir: Path) -> None:
-    """Test removing a project."""
+def test_adding_same_project_again_replaces_its_entry(
+    temp_templates_dir: Path,
+) -> None:
+    """Re-adding a project updates its sets instead of duplicating it."""
     mapping = ProjectMapping(temp_templates_dir)
+    mapping.add_project(Path("/srv/my-project"), ["env_a"])
 
-    # Add and then remove a project
-    project_path = Path("/home/user/my-project")
-    mapping.add_project(project_path, ["test_env"])
+    mapping.add_project(Path("/srv/my-project"), ["env_b"])
 
-    assert mapping.get_project_info(project_path) is not None
-
-    mapping.remove_project(project_path)
-    assert mapping.get_project_info(project_path) is None
+    assert list(mapping.get_all_projects()) == ["/srv/my-project"]
+    assert mapping.get_all_projects()["/srv/my-project"]["environment_sets"] == [
+        "env_b"
+    ]
 
 
 def test_get_projects_by_environment_set(temp_templates_dir: Path) -> None:
@@ -104,30 +93,6 @@ def test_get_environment_set_usage(temp_templates_dir: Path) -> None:
     assert usage["env_c"] == 1
 
 
-def test_update_last_synced(temp_templates_dir: Path) -> None:
-    """Test updating last_synced timestamp."""
-    mapping = ProjectMapping(temp_templates_dir)
-
-    project_path = Path("/my-project")
-    mapping.add_project(project_path, ["test_env"])
-
-    # Get initial timestamp
-    info1 = mapping.get_project_info(project_path)
-    timestamp1 = info1["last_synced"]
-
-    # Update timestamp
-    import time
-
-    time.sleep(0.1)  # Small delay to ensure different timestamp
-    mapping.update_last_synced(project_path)
-
-    # Check updated timestamp
-    info2 = mapping.get_project_info(project_path)
-    timestamp2 = info2["last_synced"]
-
-    assert timestamp2 > timestamp1
-
-
 def test_save_and_load_mapping(temp_templates_dir: Path) -> None:
     """Test saving and loading project mapping."""
     mapping1 = ProjectMapping(temp_templates_dir)
@@ -143,9 +108,11 @@ def test_save_and_load_mapping(temp_templates_dir: Path) -> None:
     mapping2 = ProjectMapping(temp_templates_dir)
 
     # Verify data is loaded correctly
-    assert len(mapping2.get_all_projects()) == 2
-    assert mapping2.get_project_info(Path("/project1")) is not None
-    assert mapping2.get_project_info(Path("/project2")) is not None
+    assert set(mapping2.get_all_projects()) == {"/project1", "/project2"}
+    assert mapping2.get_all_projects()["/project2"]["environment_sets"] == [
+        "env_b",
+        "env_c",
+    ]
 
 
 def test_cleanup_missing_projects(temp_templates_dir: Path) -> None:
@@ -166,34 +133,6 @@ def test_cleanup_missing_projects(temp_templates_dir: Path) -> None:
     assert len(removed) >= 2  # At least the two non-existing paths
     assert "/non/existing/path1" in str(removed)
     assert "/non/existing/path2" in str(removed)
-
-
-def test_find_projects_needing_sync(temp_templates_dir: Path) -> None:
-    """Test finding projects that need synchronization."""
-    mapping = ProjectMapping(temp_templates_dir)
-
-    # Add projects with different timestamps
-    now = datetime.now()
-    old_time = (now - timedelta(hours=48)).isoformat()
-    recent_time = (now - timedelta(hours=12)).isoformat()
-
-    # Manually set timestamps
-    mapping.mapping_data["projects"] = {
-        "/old-project": {"environment_sets": ["env_a"], "last_synced": old_time},
-        "/recent-project": {"environment_sets": ["env_b"], "last_synced": recent_time},
-        "/no-timestamp-project": {
-            "environment_sets": ["env_c"]
-            # No last_synced field
-        },
-    }
-
-    # Find projects older than 24 hours
-    old_projects = mapping.find_projects_needing_sync(hours=24)
-
-    paths = [p["path"] for p in old_projects]
-    assert "/old-project" in paths
-    assert "/no-timestamp-project" in paths
-    assert "/recent-project" not in paths
 
 
 def test_path_normalization_with_home_directory(temp_templates_dir: Path) -> None:

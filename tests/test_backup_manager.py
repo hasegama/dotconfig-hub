@@ -104,20 +104,6 @@ class TestFindBackups:
 
         assert BackupManager(temp_dir).find_backups() == {}
 
-    def test_list_versions_newest_first(self, temp_dir: Path) -> None:
-        """list_versions returns timestamps in descending order."""
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("a1")
-        (temp_dir / "a.txt.bak.20260603_120000").write_text("a3")
-        (temp_dir / "a.txt.bak.20260602_120000").write_text("a2")
-
-        versions = BackupManager(temp_dir).list_versions()
-
-        assert versions == [
-            "20260603_120000",
-            "20260602_120000",
-            "20260601_120000",
-        ]
-
 
 class TestClean:
     """Test BackupManager.clean."""
@@ -134,16 +120,6 @@ class TestClean:
         assert (temp_dir / "a.txt").exists()
         assert not (temp_dir / "a.txt.bak.20260601_120000").exists()
         assert not (temp_dir / "a.txt.bak.20260602_120000").exists()
-
-    def test_clean_dry_run_keeps_files(self, temp_dir: Path) -> None:
-        """Dry-run reports targets without deleting them."""
-        bak = temp_dir / "a.txt.bak.20260601_120000"
-        bak.write_text("old")
-
-        removed = BackupManager(temp_dir).clean(dry_run=True)
-
-        assert removed == [bak]
-        assert bak.exists()
 
     def test_clean_keeps_plain_bak_files(self, temp_dir: Path) -> None:
         """Manual .bak files (no timestamp) survive a clean."""

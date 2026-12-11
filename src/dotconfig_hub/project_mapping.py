@@ -3,7 +3,7 @@
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import yaml
 
@@ -56,20 +56,6 @@ class ProjectMapping:
         with open(self.mapping_path, "w", encoding="utf-8") as f:
             yaml.dump(self.mapping_data, f, default_flow_style=False, sort_keys=False)
 
-    def _normalize_project_path(self, project_path: Path) -> str:
-        """Normalize project path for consistent storage.
-
-        Args:
-        ----
-            project_path: Project directory path
-
-        Returns:
-        -------
-            Normalized path string
-
-        """
-        return to_home_relative_str(project_path)
-
     def add_project(self, project_path: Path, environment_sets: List[str]) -> None:
         """Add or update a project's environment set mapping.
 
@@ -79,40 +65,10 @@ class ProjectMapping:
             environment_sets: List of environment set names used by the project
 
         """
-        normalized_path = self._normalize_project_path(project_path)
-
-        self.mapping_data["projects"][normalized_path] = {
+        self.mapping_data["projects"][to_home_relative_str(project_path)] = {
             "environment_sets": environment_sets,
             "last_synced": datetime.now().isoformat(),
         }
-
-    def remove_project(self, project_path: Path) -> None:
-        """Remove a project from the mapping.
-
-        Args:
-        ----
-            project_path: Path to the project directory
-
-        """
-        normalized_path = self._normalize_project_path(project_path)
-
-        if normalized_path in self.mapping_data["projects"]:
-            del self.mapping_data["projects"][normalized_path]
-
-    def get_project_info(self, project_path: Path) -> Optional[Dict[str, Any]]:
-        """Get information about a specific project.
-
-        Args:
-        ----
-            project_path: Path to the project directory
-
-        Returns:
-        -------
-            Project info dict or None if not found
-
-        """
-        normalized_path = self._normalize_project_path(project_path)
-        return self.mapping_data["projects"].get(normalized_path)
 
     def get_projects_by_environment_set(self, env_set: str) -> List[Dict[str, Any]]:
         """Get all projects using a specific environment set.
@@ -162,21 +118,6 @@ class ProjectMapping:
 
         return usage
 
-    def update_last_synced(self, project_path: Path) -> None:
-        """Update the last_synced timestamp for a project.
-
-        Args:
-        ----
-            project_path: Path to the project directory
-
-        """
-        normalized_path = self._normalize_project_path(project_path)
-
-        if normalized_path in self.mapping_data["projects"]:
-            self.mapping_data["projects"][normalized_path][
-                "last_synced"
-            ] = datetime.now().isoformat()
-
     def cleanup_missing_projects(self) -> List[str]:
         """Remove projects that no longer exist from the mapping.
 
@@ -196,37 +137,3 @@ class ProjectMapping:
                 removed.append(project_path)
 
         return removed
-
-    def find_projects_needing_sync(self, hours: int = 24) -> List[Dict[str, Any]]:
-        """Find projects that haven't been synced recently.
-
-        Args:
-        ----
-            hours: Number of hours to consider as "recent"
-
-        Returns:
-        -------
-            List of project info dicts with 'path' key added
-
-        """
-        cutoff = datetime.now().timestamp() - (hours * 3600)
-        old_projects: List[Dict[str, Any]] = []
-
-        for project_path, info in self.mapping_data["projects"].items():
-            last_synced_str = info.get("last_synced")
-
-            # Treat missing or unparseable timestamps as "needs sync"
-            needs_sync = True
-            if last_synced_str:
-                try:
-                    last_synced = datetime.fromisoformat(last_synced_str)
-                    needs_sync = last_synced.timestamp() < cutoff
-                except (ValueError, TypeError):
-                    pass
-
-            if needs_sync:
-                project_info = info.copy()
-                project_info["path"] = project_path
-                old_projects.append(project_info)
-
-        return old_projects

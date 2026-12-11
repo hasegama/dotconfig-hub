@@ -12,7 +12,6 @@ from rich.prompt import Confirm, Prompt
 from .backup import BACKUP_TIMESTAMP_FORMAT, make_backup_path
 from .config import Config
 from .diff import DiffViewer
-from .project_mapping import ProjectMapping
 
 
 class SyncDirection:
@@ -31,7 +30,6 @@ class FileSyncer:
     def __init__(
         self,
         config: Config,
-        project_mapping: Optional[ProjectMapping] = None,
         include_init_only: bool = False,
     ) -> None:
         """Initialize the file syncer.
@@ -39,13 +37,11 @@ class FileSyncer:
         Args:
         ----
             config: Configuration instance
-            project_mapping: Project mapping instance (optional)
             include_init_only: If True, sync init_only files even when they
                 already exist at the target. Related: Issue #6
 
         """
         self.config = config
-        self.project_mapping = project_mapping
         self.include_init_only = include_init_only
         self.console = Console()
         self.diff_viewer = DiffViewer()

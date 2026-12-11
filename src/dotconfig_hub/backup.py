@@ -107,27 +107,18 @@ class BackupManager:
             paths.sort()
         return grouped
 
-    def list_versions(self) -> List[str]:
-        """Return available backup timestamps, newest first."""
-        return sorted(self.find_backups(), reverse=True)
-
-    def clean(self, dry_run: bool = False) -> List[Path]:
+    def clean(self) -> List[Path]:
         """Delete every backup file under the root.
 
-        Args:
-        ----
-            dry_run: If True, only report what would be deleted.
-
-        Returns:
+        Returns
         -------
-            The backup file paths that were (or would be) deleted.
+            The backup file paths that were deleted.
 
         """
         removed: List[Path] = []
         for _timestamp, paths in sorted(self.find_backups().items()):
             for path in paths:
-                if not dry_run:
-                    path.unlink()
+                path.unlink()
                 removed.append(path)
         return removed
 

@@ -350,12 +350,8 @@ Built with [Claude Code](https://claude.ai/code).
 
 ### Dependencies
 
-| Runtime | Development |
-|---------|-------------|
-| click | ruff |
-| pyyaml | black |
-| rich | pytest |
-| gitpython | pre-commit |
+- **Runtime** — click, pyyaml, rich
+- **Development** — ruff, black, pytest, pre-commit
 
 ### Contributing
 
