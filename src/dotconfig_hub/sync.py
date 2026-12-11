@@ -7,8 +7,9 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 
+from .backup import BACKUP_TIMESTAMP_FORMAT, make_backup_path
 from .config import Config
 from .diff import DiffViewer
 from .project_mapping import ProjectMapping
@@ -20,6 +21,8 @@ class SyncDirection:
     TO_LOCAL = "local"  # Update local files from central
     TO_REMOTE = "remote"  # Update central files from local
     SKIP = "skip"  # Skip this file
+    DELETE_LOCAL = "delete_local"  # Backup-rename the Project-side file
+    DELETE_REMOTE = "delete_remote"  # Backup-rename the Hub-side file
 
 
 class FileSyncer:
@@ -46,6 +49,22 @@ class FileSyncer:
         self.include_init_only = include_init_only
         self.console = Console()
         self.diff_viewer = DiffViewer()
+        # Backup version suffix shared by the whole sync session.
+        # Lazily fixed on first use (see _get_backup_timestamp).
+        self._session_timestamp: Optional[str] = None
+
+    def _get_backup_timestamp(self) -> str:
+        """Return the backup timestamp for this sync session.
+
+        The timestamp is fixed once per session (on first backup creation)
+        so that every backup produced by one sync run shares the same
+        ``.bak.<timestamp>`` suffix. This lets one suffix represent one
+        consistent "version" that the rollback command can restore as a
+        whole, instead of each file getting its own write-time timestamp.
+        """
+        if self._session_timestamp is None:
+            self._session_timestamp = datetime.now().strftime(BACKUP_TIMESTAMP_FORMAT)
+        return self._session_timestamp
 
     def sync_tool(
         self,
@@ -334,14 +353,34 @@ class FileSyncer:
         if not dry_run:
             synced = self._perform_sync(source, target, direction)
             if synced:
-                self.console.print(f"[green]✓ Synced {target.name}[/green]")
+                if direction == SyncDirection.DELETE_LOCAL:
+                    self.console.print(
+                        f"[green]✓ Deleted Project-side {target.name} "
+                        f"(backup retained)[/green]"
+                    )
+                elif direction == SyncDirection.DELETE_REMOTE:
+                    self.console.print(
+                        f"[green]✓ Deleted Hub-side {source.name} "
+                        f"(backup retained)[/green]"
+                    )
+                else:
+                    self.console.print(f"[green]✓ Synced {target.name}[/green]")
             return synced
         else:
-            action = "Would sync (dry run)"
             if direction == SyncDirection.TO_LOCAL:
-                self.console.print(f"[cyan]{action}: Hub → Project[/cyan]")
-            else:
-                self.console.print(f"[cyan]{action}: Project → Hub[/cyan]")
+                self.console.print("[cyan]Would sync (dry run): Hub → Project[/cyan]")
+            elif direction == SyncDirection.TO_REMOTE:
+                self.console.print("[cyan]Would sync (dry run): Project → Hub[/cyan]")
+            elif direction == SyncDirection.DELETE_LOCAL:
+                self.console.print(
+                    f"[cyan]Would delete (dry run): Project-side "
+                    f"{target} (with backup)[/cyan]"
+                )
+            elif direction == SyncDirection.DELETE_REMOTE:
+                self.console.print(
+                    f"[cyan]Would delete (dry run): Hub-side "
+                    f"{source} (with backup)[/cyan]"
+                )
             return True
 
     def _prompt_sync_direction(self, source: Path, target: Path) -> str:
@@ -354,7 +393,8 @@ class FileSyncer:
 
         Returns:
         -------
-            Sync direction (TO_LOCAL, TO_REMOTE, or SKIP)
+            Sync direction (TO_LOCAL, TO_REMOTE, DELETE_LOCAL,
+            DELETE_REMOTE, or SKIP)
 
         """
         choices = {
@@ -365,14 +405,46 @@ class FileSyncer:
             "c": ("[C]hanges only (context diff)", None),
         }
 
+        # Issue #15: when one side is missing, "updating" the side that still
+        # has the file means deleting it (with backup) so both sides match.
+        # Reuse the familiar p/h keys instead of a separate key to keep the
+        # prompt simple.
+        source_missing = not source.exists()
+        target_missing = not target.exists()
+        if target_missing and not source_missing:
+            choices["h"] = (
+                "Update [H]ub (Project → Hub): " "delete Hub-side file (with backup)",
+                SyncDirection.DELETE_REMOTE,
+            )
+        elif source_missing and not target_missing:
+            choices["p"] = (
+                "Update [P]roject (Hub → Project): "
+                "delete Project-side file (with backup)",
+                SyncDirection.DELETE_LOCAL,
+            )
+
         while True:
-            # Display action choices
-            self.console.print("\n[bold cyan]Choose action:[/bold cyan]")
+            # Repeat the full file paths right above the action prompt: with a
+            # large diff (or after re-displaying it via d/c) the header printed
+            # before the diff has scrolled away and the user can no longer
+            # tell which file the prompt refers to. Use a "select"-oriented
+            # heading (not "Comparing") since the user is about to choose an
+            # action here (Issue #13 follow-up).
+            # Skip the whole block when either side is missing: in that case
+            # there is no large diff to scroll past, and the "... does not
+            # exist" report just above already names both paths.
+            if not source_missing and not target_missing:
+                self.console.print(
+                    "\n[bold blue]Select sync direction for:[/bold blue]"
+                )
+                self.console.print(f"Hub: [green]{source}[/green]")
+                self.console.print(f"Project: [yellow]{target}[/yellow]")
+            self.console.print("[bold cyan]Choose action:[/bold cyan]")
             for _key, (desc, _) in choices.items():
                 self.console.print(f"  {desc}")
 
             choice = Prompt.ask(
-                "Select [p/h/s/d/c]",
+                f"Select [{'/'.join(choices.keys())}]",
                 choices=[key for key in choices.keys()],
                 default="s",
             ).lower()
@@ -410,10 +482,52 @@ class FileSyncer:
         elif direction == SyncDirection.TO_REMOTE:
             # Project → Hub
             return self._copy_file(target, source, create_backup=True)
+        elif direction == SyncDirection.DELETE_LOCAL:
+            return self._delete_with_backup(target, side="Project")
+        elif direction == SyncDirection.DELETE_REMOTE:
+            return self._delete_with_backup(source, side="Hub")
         self.console.print(
             f"[yellow]⚠ Skipped: unknown sync direction '{direction}'[/yellow]"
         )
         return False
+
+    def _delete_with_backup(self, path: Path, side: str) -> bool:
+        """Rename a file to a timestamped .bak file after user confirmation.
+
+        Used when one side of a sync pair is missing and the user chooses to
+        drop the surviving file instead of propagating it. The file is not
+        permanently removed — it is renamed to ``<name>.bak.<timestamp>`` so
+        it can be recovered manually. Related: Issue #15.
+
+        Args:
+        ----
+            path: File to rename out.
+            side: Human-readable label ("Hub" or "Project") used in the
+                confirmation prompt and status messages.
+
+        Returns:
+        -------
+            True if the file was renamed, False if it was missing or the
+            user declined the confirmation.
+
+        """
+        if not path.exists():
+            self.console.print(
+                f"[yellow]⚠ Skipped: file does not exist: {path}[/yellow]"
+            )
+            return False
+
+        if not Confirm.ask(
+            f"Delete the {side}-side file? ({path})",
+            default=False,
+        ):
+            self.console.print("[yellow]Deletion cancelled[/yellow]")
+            return False
+
+        backup_path = make_backup_path(path, self._get_backup_timestamp())
+        path.rename(backup_path)
+        self.console.print(f"[dim]Renamed {path.name} → {backup_path.name}[/dim]")
+        return True
 
     def _copy_file(self, src: Path, dst: Path, create_backup: bool = True) -> bool:
         """Copy file with optional backup.
@@ -438,8 +552,7 @@ class FileSyncer:
 
         # Create timestamped backup if destination exists
         if create_backup and dst.exists():
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_path = dst.with_suffix(f"{dst.suffix}.bak.{timestamp}")
+            backup_path = make_backup_path(dst, self._get_backup_timestamp())
             shutil.copy2(dst, backup_path)
             self.console.print(f"[dim]Created backup: {backup_path}[/dim]")
 

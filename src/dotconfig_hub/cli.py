@@ -10,6 +10,7 @@ from rich.console import Console
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+from .backup import BACKUP_TIMESTAMP_FORMAT, BackupManager
 from .compare import EnvSetComparer
 from .config import Config
 from .project_config import ProjectConfig
@@ -290,6 +291,46 @@ def global_config(templates_dir: Path, env_sets: str) -> None:
     )
 
 
+def _resolve_env_set_choice(
+    templates_config: dict, env_set: Optional[str]
+) -> Optional[str]:
+    """Resolve an environment set name, prompting interactively if needed.
+
+    Shared by `init` and `add`. Returns None when the given name is unknown.
+    """
+    available_sets = [*templates_config["environment_sets"]]
+
+    if not env_set:
+        console.print("Available environment sets:")
+        for i, set_name in enumerate(available_sets, 1):
+            set_config = templates_config["environment_sets"][set_name]
+            description = set_config.get("description", "No description")
+            console.print(f"  {i}. [cyan]{set_name}[/cyan]: {description}")
+
+        while True:
+            choice = Prompt.ask(
+                "\nSelect environment set (number or name)",
+                choices=[str(i) for i in range(1, len(available_sets) + 1)]
+                + available_sets,
+                show_choices=False,
+            )
+
+            if choice.isdigit():
+                idx = int(choice) - 1
+                if 0 <= idx < len(available_sets):
+                    return available_sets[idx]
+            elif choice in available_sets:
+                return choice
+
+            console.print("[red]Invalid choice[/red]")
+
+    if env_set not in available_sets:
+        console.print(f"[red]Unknown environment set: {env_set}[/red]")
+        console.print(f"[yellow]Available sets: {', '.join(available_sets)}[/yellow]")
+        return None
+    return env_set
+
+
 @main.command()
 @click.option("--env-set", "-e", help="Environment set to initialize")
 @click.option(
@@ -326,37 +367,8 @@ def init(env_set: str, force: bool) -> None:
     with open(templates_config_path, "r", encoding="utf-8") as f:
         templates_config = yaml.safe_load(f)
 
-    available_sets = [*templates_config["environment_sets"]]
-
-    if not env_set:
-        console.print("Available environment sets:")
-        for i, set_name in enumerate(available_sets, 1):
-            set_config = templates_config["environment_sets"][set_name]
-            description = set_config.get("description", "No description")
-            console.print(f"  {i}. [cyan]{set_name}[/cyan]: {description}")
-
-        while True:
-            choice = Prompt.ask(
-                "\nSelect environment set (number or name)",
-                choices=[str(i) for i in range(1, len(available_sets) + 1)]
-                + available_sets,
-                show_choices=False,
-            )
-
-            if choice.isdigit():
-                idx = int(choice) - 1
-                if 0 <= idx < len(available_sets):
-                    env_set = available_sets[idx]
-                    break
-            elif choice in available_sets:
-                env_set = choice
-                break
-
-            console.print("[red]Invalid choice[/red]")
-
-    if env_set not in available_sets:
-        console.print(f"[red]Unknown environment set: {env_set}[/red]")
-        console.print(f"[yellow]Available sets: {', '.join(available_sets)}[/yellow]")
+    env_set = _resolve_env_set_choice(templates_config, env_set)
+    if env_set is None:
         return
 
     current_sets = project_config.get_active_environment_sets()
@@ -365,7 +377,14 @@ def init(env_set: str, force: bool) -> None:
         console.print("Use --force to reconfigure")
         return
 
-    project_config.add_environment_set(env_set)
+    # Replace (not append) the active environment set: the current spec
+    # assumes a project syncs with exactly one environment set at a time.
+    replaced_sets = [s for s in current_sets if s != env_set]
+    if replaced_sets:
+        console.print(
+            f"[yellow]Replacing active environment set(s): {', '.join(replaced_sets)}[/yellow]"
+        )
+    project_config.set_active_environment_sets([env_set])
     project_config.save_config()
 
     templates_source = project_config.get_templates_source()
@@ -383,6 +402,67 @@ def init(env_set: str, force: bool) -> None:
     console.print("\n[cyan]Next steps:[/cyan]")
     console.print("  • Run 'dotconfig-hub sync' to synchronize files")
     console.print("  • Run 'dotconfig-hub list' to see configured tools")
+
+
+@main.command()
+@click.option("--env-set", "-e", help="Environment set to add")
+def add(env_set: str) -> None:
+    """Add an environment set to the project's active sets.
+
+    Unlike 'init', which replaces the active environment set, this command
+    appends the selected set. Active sets are synced sequentially in the
+    order they were added.
+
+    Examples
+    --------
+        dotconfig-hub add --env-set my_project_init_template
+        dotconfig-hub add -e my_project_init_template
+
+    """
+    console.print("\n[bold blue]dotconfig-hub Add Environment Set[/bold blue]")
+
+    project_config = ProjectConfig()
+
+    issues = project_config.validate_setup()
+    if issues:
+        console.print("[red]Setup issues found:[/red]")
+        for issue in issues:
+            console.print(f"  • {issue}")
+        console.print("\n[yellow]Run 'dotconfig-hub setup' first[/yellow]")
+        return
+
+    templates_config_path = project_config.get_templates_config_path()
+    with open(templates_config_path, "r", encoding="utf-8") as f:
+        templates_config = yaml.safe_load(f)
+
+    env_set = _resolve_env_set_choice(templates_config, env_set)
+    if env_set is None:
+        return
+
+    current_sets = project_config.get_active_environment_sets()
+    if env_set in current_sets:
+        console.print(f"[yellow]Environment set '{env_set}' is already active[/yellow]")
+        return
+
+    project_config.add_environment_set(env_set)
+    project_config.save_config()
+
+    templates_source = project_config.get_templates_source()
+    project_mapping = ProjectMapping(templates_source)
+    project_mapping.add_project(
+        Path.cwd(), project_config.get_active_environment_sets()
+    )
+    project_mapping.save_mapping()
+
+    set_config = templates_config["environment_sets"][env_set]
+    tools = [*set_config.get("tools", {})]
+
+    active_sets = project_config.get_active_environment_sets()
+    console.print(f"[green]✓ Environment set '{env_set}' added[/green]")
+    console.print(f"[dim]Tools available: {', '.join(tools)}[/dim]")
+    console.print(f"[dim]Active sets (sync order): {', '.join(active_sets)}[/dim]")
+    console.print("\n[cyan]Next steps:[/cyan]")
+    console.print("  • Run 'dotconfig-hub sync' to synchronize files")
 
 
 @main.command()
@@ -524,6 +604,166 @@ def sync(
     except Exception as e:
         console.print(f"\n[red]Error during sync: {e}[/red]")
         raise
+
+
+def _resolve_backup_root(target: str) -> Optional[Path]:
+    """Resolve the directory that clean/rollback operate on.
+
+    'project' maps to the current working directory and 'hub' to the
+    templates source. Hub and Project are handled separately on purpose
+    so each side's backups can be managed independently.
+    Related: BackupManager (backup.py).
+    """
+    if target == "project":
+        return Path.cwd()
+    project_config = ProjectConfig()
+    source = project_config.get_templates_source()
+    if source is None:
+        console.print(
+            "[red]Templates source is not configured. "
+            "Run 'dotconfig-hub setup' first[/red]"
+        )
+    return source
+
+
+def _display_backup_versions(backups: dict) -> None:
+    """Show available backup versions (timestamp groups) as a table."""
+    table = Table(title="Backup versions")
+    table.add_column("Version", style="cyan")
+    table.add_column("Created", style="white")
+    table.add_column("Files", justify="right")
+    for timestamp in sorted(backups, reverse=True):
+        created = datetime.strptime(timestamp, BACKUP_TIMESTAMP_FORMAT)
+        table.add_row(
+            timestamp,
+            created.strftime("%Y-%m-%d %H:%M:%S"),
+            str(len(backups[timestamp])),
+        )
+    console.print(table)
+
+
+@main.command()
+@click.argument("target", type=click.Choice(["project", "hub"]))
+@click.option(
+    "--dry-run",
+    "-n",
+    is_flag=True,
+    help="Show what would be deleted without deleting",
+)
+@click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt")
+def clean(target: str, dry_run: bool, yes: bool) -> None:
+    """Delete timestamped .bak files created by sync.
+
+    TARGET is 'project' (current directory) or 'hub' (templates source).
+    Only files matching <name>.bak.<YYYYMMDD_HHMMSS> are deleted; plain
+    .bak files are left untouched.
+
+    Examples
+    --------
+        dotconfig-hub clean project           # Clean backups in this project
+        dotconfig-hub clean hub               # Clean backups in the hub
+        dotconfig-hub clean project --dry-run # Preview deletions
+
+    """
+    root = _resolve_backup_root(target)
+    if root is None:
+        return
+
+    console.print(f"\n[bold blue]dotconfig-hub Clean[/bold blue] ({target}: {root})")
+
+    manager = BackupManager(root)
+    backups = manager.find_backups()
+    if not backups:
+        console.print("[green]No backup files found[/green]")
+        return
+
+    _display_backup_versions(backups)
+    total = sum(len(paths) for paths in backups.values())
+
+    if dry_run:
+        console.print(
+            f"[yellow]DRY RUN: {total} backup file(s) would be deleted[/yellow]"
+        )
+        for timestamp in sorted(backups):
+            for path in backups[timestamp]:
+                console.print(f"  [dim]{path}[/dim]")
+        return
+
+    if not yes and not Confirm.ask(f"Delete {total} backup file(s)?", default=False):
+        console.print("[yellow]Clean cancelled[/yellow]")
+        return
+
+    removed = manager.clean()
+    console.print(f"[green]✓ Deleted {len(removed)} backup file(s)[/green]")
+
+
+@main.command()
+@click.argument("target", type=click.Choice(["project", "hub"]))
+@click.option(
+    "--version",
+    "-v",
+    "version",
+    help="Backup version (YYYYMMDD_HHMMSS) to restore. Prompted when omitted.",
+)
+@click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt")
+def rollback(target: str, version: Optional[str], yes: bool) -> None:
+    """Roll back files to a selected backup version.
+
+    Restores every <name>.bak.<VERSION> file under TARGET to its original
+    path. The displaced current files are preserved as a new backup version
+    stamped with the rollback time, so the rollback itself can be undone.
+
+    Examples
+    --------
+        dotconfig-hub rollback project                       # Pick interactively
+        dotconfig-hub rollback hub --version 20260612_153000
+
+    """
+    root = _resolve_backup_root(target)
+    if root is None:
+        return
+
+    console.print(f"\n[bold blue]dotconfig-hub Rollback[/bold blue] ({target}: {root})")
+
+    manager = BackupManager(root)
+    backups = manager.find_backups()
+    if not backups:
+        console.print("[green]No backup files found[/green]")
+        return
+
+    _display_backup_versions(backups)
+    versions = sorted(backups, reverse=True)
+
+    if version is None:
+        version = Prompt.ask(
+            "Select version to restore", choices=versions, default=versions[0]
+        )
+    elif version not in backups:
+        console.print(
+            f"[red]Version '{version}' not found. "
+            f"Available: {', '.join(versions)}[/red]"
+        )
+        return
+
+    console.print(f"\n[bold]Files in version {version}:[/bold]")
+    for path in backups[version]:
+        console.print(f"  [dim]{path}[/dim]")
+
+    if not yes and not Confirm.ask(
+        f"Restore {len(backups[version])} file(s) from version {version}?",
+        default=False,
+    ):
+        console.print("[yellow]Rollback cancelled[/yellow]")
+        return
+
+    restored = manager.rollback(version)
+    for backup_file, original in restored:
+        console.print(
+            f"  [green]✓[/green] {original} [dim](from {backup_file.name})[/dim]"
+        )
+    console.print(
+        f"[green]✓ Restored {len(restored)} file(s) from version {version}[/green]"
+    )
 
 
 @main.command()

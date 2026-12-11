@@ -1,6 +1,8 @@
 """Configuration management for AI instructions sync tool."""
 
 import glob
+import sys
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
@@ -10,6 +12,14 @@ import yaml
 # .bak files are auto-created by dotconfig-hub during sync as backups
 # and should not be picked up as sync targets.
 DEFAULT_EXCLUDE_SUFFIXES: Tuple[str, ...] = (".bak",)
+
+# Default gitignore-style patterns excluded from sync, applied globally to
+# every tool entry on both hub and project sides. OS metadata files such as
+# .DS_Store became discoverable once glob patterns started matching dotfiles
+# (Issue #16), so they are excluded here by default. Users can extend this
+# list via the top-level `exclude:` key in config.yaml (patterns are merged
+# with, not replacing, these defaults).
+DEFAULT_EXCLUDE_PATTERNS: Tuple[str, ...] = (".DS_Store",)
 
 
 class UnsafePathError(ValueError):
@@ -70,12 +80,15 @@ class FileEntry(NamedTuple):
         source: Hub-side path (e.g. ".gitignore.hub")
         is_init_only: If True, file is only synced on first setup (Issue #6)
         target: Project-side path when renaming (None = same as source, Issue #10)
+        is_negation: If True, this entry excludes files matching source pattern
+                     (gitignore-style '!' prefix, Issue #14)
 
     """
 
     source: str
     is_init_only: bool
     target: Optional[str] = None
+    is_negation: bool = False
 
 
 class Config:
@@ -92,6 +105,11 @@ class Config:
         self.config_data = self._load_config()
         self.base_dir = self.config_path.parent if self.config_path else Path.cwd()
         self._migrate_old_config()
+        # Global exclude patterns: defaults merged with the optional top-level
+        # `exclude:` key (the key may be absent, hence .get with a default).
+        self.exclude_patterns: Tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS + tuple(
+            self.config_data.get("exclude", [])
+        )
 
     def _find_config_file(self) -> Optional[Path]:
         """Search for config.yaml in current and parent directories."""
@@ -134,18 +152,125 @@ class Config:
     def _is_excluded(
         file_path: Path,
         exclude_suffixes: Tuple[str, ...] = DEFAULT_EXCLUDE_SUFFIXES,
+        exclude_patterns: Tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS,
+        base_dir: Optional[Path] = None,
     ) -> bool:
-        """Check if a file should be excluded from sync based on its suffixes.
+        """Check if a file should be excluded from sync.
 
-        A file is excluded if any of its suffix components matches an exclude
-        suffix.  For example, ``ci.yml.bak`` has suffixes ``['.yml', '.bak']``
-        and is excluded when ``'.bak'`` is in the list.  Timestamped backups
-        like ``ci.yml.bak.20260325_202320`` are also caught because ``'.bak'``
-        appears in their suffixes list.
+        Two independent checks are applied:
+
+        1. Suffix check: a file is excluded if any of its suffix components
+           matches an exclude suffix.  For example, ``ci.yml.bak`` has
+           suffixes ``['.yml', '.bak']`` and is excluded when ``'.bak'`` is
+           in the list.  Timestamped backups like
+           ``ci.yml.bak.20260325_202320`` are also caught because ``'.bak'``
+           appears in their suffixes list.
+
+        2. Pattern check (gitignore semantics): patterns without a ``/`` are
+           matched against the file name only, so ``.DS_Store`` excludes the
+           file at any depth.  Patterns containing a ``/`` are matched against
+           the path relative to ``base_dir`` (skipped when ``base_dir`` is
+           None or the file is outside it).
+
+        Args:
+            file_path: Path to check (absolute or relative)
+            exclude_suffixes: File suffixes to exclude (e.g. .bak)
+            exclude_patterns: Global gitignore-style exclude patterns
+            base_dir: Base directory for relative-path pattern matching
+
         """
-        if not exclude_suffixes:
+        if exclude_suffixes and any(s in exclude_suffixes for s in file_path.suffixes):
+            return True
+
+        for pattern in exclude_patterns:
+            if "/" in pattern:
+                if base_dir is None:
+                    continue
+                try:
+                    rel = str(file_path.relative_to(base_dir))
+                except ValueError:
+                    continue
+                if fnmatch(rel, pattern):
+                    return True
+            elif fnmatch(file_path.name, pattern):
+                return True
+
+        return False
+
+    @staticmethod
+    def _apply_negation(
+        file_list: List[Path],
+        negation_pattern: str,
+        base_dir: Path,
+    ) -> List[Path]:
+        """Remove files matching a negation pattern from the list.
+
+        Matches against relative paths from base_dir using fnmatch,
+        following gitignore-style semantics (Issue #14).
+
+        Args:
+            file_list: Current list of resolved file paths (absolute)
+            negation_pattern: Pattern to match against (without '!' prefix)
+            base_dir: Base directory for computing relative paths
+
+        Returns:
+            Filtered list with matching files removed
+
+        """
+        result: List[Path] = []
+        for p in file_list:
+            try:
+                rel = str(p.relative_to(base_dir))
+            except ValueError:
+                result.append(p)
+                continue
+            if not fnmatch(rel, negation_pattern):
+                result.append(p)
+        return result
+
+    @staticmethod
+    def _matches_negation(
+        file_path: Path,
+        negation_pattern: str,
+        base_dir: Path,
+    ) -> bool:
+        """Check if a file path matches a negation pattern.
+
+        Args:
+            file_path: Absolute path to check
+            negation_pattern: Pattern to match against (without '!' prefix)
+            base_dir: Base directory for computing relative paths
+
+        Returns:
+            True if the file matches the negation pattern
+
+        """
+        try:
+            rel = str(file_path.relative_to(base_dir))
+        except ValueError:
             return False
-        return any(s in exclude_suffixes for s in file_path.suffixes)
+        return fnmatch(rel, negation_pattern)
+
+    @staticmethod
+    def _glob(pattern: str, *, recursive: bool = False) -> List[str]:
+        """Glob that matches dotfiles for wildcard patterns.
+
+        Python's stdlib ``glob.glob()`` skips files whose name starts with ``.``
+        by default. On Python 3.11+ we pass ``include_hidden=True``. On older
+        versions we run a second pass with a ``.``-prefixed pattern to pick up
+        dotfiles when the pattern's leaf starts with a wildcard.
+
+        Related: Issue #16 - glob patterns must match dotfiles.
+        """
+        if sys.version_info >= (3, 11):
+            return glob.glob(pattern, recursive=recursive, include_hidden=True)
+
+        results: Set[str] = set(glob.glob(pattern, recursive=recursive))
+        leaf = Path(pattern).name
+        if leaf.startswith(("*", "?")):
+            dot_pattern = str(Path(pattern).parent / ("." + leaf))
+            results.update(glob.glob(dot_pattern, recursive=recursive))
+        return list(results)
 
     @staticmethod
     def _parse_file_entry(entry: Union[str, Dict[str, Any]]) -> FileEntry:
@@ -159,11 +284,21 @@ class Config:
           - dict:   {source: ".gitignore.hub", target: ".gitignore", init_only: true}
               -> FileEntry(source=".gitignore.hub", is_init_only=True, target=".gitignore")
 
+        Negation pattern (gitignore-style '!' prefix, Issue #14):
+          - string: "!path/to/file"
+              -> FileEntry(source="path/to/file", is_negation=True)
+          - dict:   {source: "!configs/local.toml"}
+              -> FileEntry(source="configs/local.toml", is_negation=True)
+
         Glob patterns combined with rename (target) are not supported.
 
-        Related: Issue #6 - init_only delivery mode, Issue #10 - file rename rules
+        Related: Issue #6 - init_only delivery mode, Issue #10 - file rename rules,
+                 Issue #14 - negation patterns
         """
         if isinstance(entry, str):
+            # Negation pattern: "!pattern" excludes matching files
+            if entry.startswith("!"):
+                return FileEntry(source=entry[1:], is_init_only=False, is_negation=True)
             return FileEntry(source=entry, is_init_only=False)
         if isinstance(entry, dict):
             # New rename format: {source: ..., target: ...}
@@ -171,6 +306,17 @@ class Config:
                 source = entry["source"]
                 target = entry.get("target")
                 is_init_only = entry.get("init_only", False)
+                # Negation pattern: {source: "!pattern"}
+                if source.startswith("!"):
+                    if target:
+                        msg = (
+                            f"Negation patterns cannot be combined with rename: "
+                            f"source='{source}', target='{target}'"
+                        )
+                        raise ValueError(msg)
+                    return FileEntry(
+                        source=source[1:], is_init_only=False, is_negation=True
+                    )
                 # Glob patterns with rename are not allowed
                 if target and ("*" in source or "?" in source):
                     msg = (
@@ -297,6 +443,9 @@ class Config:
 
         Extracted so callers that already hold a tool_config can avoid a
         redundant get_tool_config() round-trip.
+
+        Entries are evaluated in order (gitignore semantics, Issue #14):
+        positive patterns add files, negation patterns ('!' prefix) remove them.
         """
         project_dir = self.get_project_dir(tool_config)
         files = tool_config.get("files", [])
@@ -304,20 +453,27 @@ class Config:
         source_files: List[Path] = []
         for entry in files:
             file_entry = self._parse_file_entry(entry)
-            if "*" in file_entry.source or "?" in file_entry.source:
+            if file_entry.is_negation:
+                # Remove files matching the negation pattern
+                source_files = self._apply_negation(
+                    source_files, file_entry.source, project_dir
+                )
+            elif "*" in file_entry.source or "?" in file_entry.source:
                 pattern_path = safe_join(project_dir, file_entry.source, "source")
-                matched_files = glob.glob(str(pattern_path), recursive=True)
+                matched_files = self._glob(str(pattern_path), recursive=True)
                 for f in matched_files:
                     p = Path(f)
                     # A match may still escape through a symlink
                     if not is_within(p, project_dir):
                         continue
-                    if not self._is_excluded(p, exclude_suffixes):
+                    if not self._is_excluded(
+                        p, exclude_suffixes, self.exclude_patterns, project_dir
+                    ):
                         source_files.append(p)
             else:
                 file_path = safe_join(project_dir, file_entry.source, "source")
                 if file_path.exists() and not self._is_excluded(
-                    file_path, exclude_suffixes
+                    file_path, exclude_suffixes, self.exclude_patterns, project_dir
                 ):
                     source_files.append(file_path)
 
@@ -419,25 +575,35 @@ class Config:
 
         files = tool_config.get("files", [])
 
-        target_files = []
+        target_files: List[Path] = []
         for entry in files:
             file_entry = self._parse_file_entry(entry)
+            if file_entry.is_negation:
+                # Remove files matching the negation pattern (Issue #14)
+                target_files = self._apply_negation(
+                    target_files, file_entry.source, target_dir
+                )
+                continue
             # Use target name (project-side) if rename is configured
             target_name = file_entry.target or file_entry.source
             # Handle glob patterns (rename not allowed with globs)
             if "*" in file_entry.source or "?" in file_entry.source:
                 pattern_path = safe_join(target_dir, file_entry.source, "source")
-                matched_files = glob.glob(str(pattern_path), recursive=True)
+                matched_files = self._glob(str(pattern_path), recursive=True)
                 for f in matched_files:
                     p = Path(f)
                     # A match may still escape through a symlink
                     if not is_within(p, target_dir):
                         continue
-                    if not self._is_excluded(p, exclude_suffixes):
+                    if not self._is_excluded(
+                        p, exclude_suffixes, self.exclude_patterns, target_dir
+                    ):
                         target_files.append(p)
             else:
                 file_path = safe_join(target_dir, target_name, "target")
-                if not self._is_excluded(file_path, exclude_suffixes):
+                if not self._is_excluded(
+                    file_path, exclude_suffixes, self.exclude_patterns, target_dir
+                ):
                     target_files.append(file_path)  # Include even if doesn't exist
 
         return target_files
@@ -476,20 +642,48 @@ class Config:
         project_dir = self.get_project_dir(tool_config)
         files = tool_config.get("files", [])
 
-        mapping = {}
+        mapping: Dict[Path, Path] = {}
         for entry in files:
             file_entry = self._parse_file_entry(entry)
+
+            # Negation pattern: remove matching entries from mapping (Issue #14)
+            if file_entry.is_negation:
+                keys_to_remove = [
+                    src
+                    for src in mapping
+                    if self._matches_negation(src, file_entry.source, project_dir)
+                    or self._matches_negation(
+                        mapping[src], file_entry.source, target_dir
+                    )
+                ]
+                for key in keys_to_remove:
+                    del mapping[key]
+                continue
+
             # Use target name (project-side) if rename is configured
             target_name = file_entry.target or file_entry.source
             # For non-glob patterns, create direct mapping
             if "*" not in file_entry.source and "?" not in file_entry.source:
                 source = safe_join(project_dir, file_entry.source, "source")
                 target = safe_join(target_dir, target_name, "target")
-                if self._is_excluded(source, exclude_suffixes):
+                if self._is_excluded(
+                    source, exclude_suffixes, self.exclude_patterns, project_dir
+                ):
                     continue
                 # Include in mapping only if at least one side is a file
                 # (skip directories to avoid IsADirectoryError during sync)
                 if source.is_file() or target.is_file():
+                    # A renamed entry (source != target name) may overlap with
+                    # glob-derived entries: e.g. "hub.mcp.json" renamed to
+                    # ".mcp.json" while a glob also matches ".mcp.json" on the
+                    # project side. Drop stale entries pointing at the same
+                    # target so the rename mapping wins regardless of the
+                    # order of entries in the config.
+                    stale_keys = [
+                        k for k, v in mapping.items() if v == target and k != source
+                    ]
+                    for k in stale_keys:
+                        del mapping[k]
                     mapping[source] = target
             else:
                 # For glob patterns, match files from both source and target
@@ -498,21 +692,36 @@ class Config:
                 target_pattern = safe_join(target_dir, file_entry.source, "target")
 
                 # Get files from both sides
-                source_files = glob.glob(str(source_pattern), recursive=True)
-                target_files = glob.glob(str(target_pattern), recursive=True)
+                source_files = self._glob(str(source_pattern), recursive=True)
+                target_files = self._glob(str(target_pattern), recursive=True)
+
+                # Targets already claimed by explicit (possibly renamed)
+                # entries: glob matches must not duplicate them (e.g. a
+                # project-side ".mcp.json" produced by a rename entry would
+                # otherwise reappear as a missing-source glob entry).
+                used_targets = set(mapping.values())
 
                 # Process source files (skip directories and excluded files)
                 for source_file in source_files:
                     source_path = Path(source_file)
                     if not source_path.is_file():
                         continue
-                    if self._is_excluded(source_path, exclude_suffixes):
+                    if self._is_excluded(
+                        source_path,
+                        exclude_suffixes,
+                        self.exclude_patterns,
+                        project_dir,
+                    ):
+                        continue
+                    if source_path in mapping:
                         continue
                     try:
                         relative_path = source_path.relative_to(project_dir)
                     except ValueError:
                         continue
                     target_path = target_dir / relative_path
+                    if target_path in used_targets:
+                        continue
                     # Either side may still escape through a symlink
                     if not (
                         is_within(source_path, project_dir)
@@ -520,6 +729,7 @@ class Config:
                     ):
                         continue
                     mapping[source_path] = target_path
+                    used_targets.add(target_path)
 
                 # Process target files that don't have corresponding source files
                 # (skip directories and excluded files)
@@ -527,7 +737,11 @@ class Config:
                     target_path = Path(target_file)
                     if not target_path.is_file():
                         continue
-                    if self._is_excluded(target_path, exclude_suffixes):
+                    if self._is_excluded(
+                        target_path, exclude_suffixes, self.exclude_patterns, target_dir
+                    ):
+                        continue
+                    if target_path in used_targets:
                         continue
                     try:
                         relative_path = target_path.relative_to(target_dir)
@@ -543,5 +757,6 @@ class Config:
                     # Only add if not already in mapping
                     if source_path not in mapping:
                         mapping[source_path] = target_path
+                        used_targets.add(target_path)
 
         return mapping
