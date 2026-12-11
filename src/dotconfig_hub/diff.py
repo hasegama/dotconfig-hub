@@ -35,8 +35,6 @@ class DiffViewer:
 
     def get_diff_lines(self, source_path: Path, target_path: Path) -> List[str]:
         """プロジェクト側から Hub 側への unified diff の行を返す。"""
-        if source_path.is_dir() or target_path.is_dir():
-            return []
         return _unified_diff(
             source_path,
             target_path,
