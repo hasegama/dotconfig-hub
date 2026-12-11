@@ -5,97 +5,11 @@
 """
 
 from pathlib import Path
-from typing import Callable, List
+from typing import List
 
 import pytest
 import yaml
-from click.testing import CliRunner, Result
-
-from dotconfig_hub.cli import main
-from dotconfig_hub.project_config import ProjectConfig
-
-HUB_CONFIG = {
-    "environment_sets": {
-        "full": {
-            "description": "Full set",
-            "tools": {
-                "docs": {
-                    "project_dir": "full",
-                    "files": [
-                        "README.md",
-                        "docs/*.md",
-                        {"source": "CLAUDE.md", "init_only": True},
-                    ],
-                },
-                "editor": {
-                    "project_dir": "full",
-                    "files": [".vscode/settings.json"],
-                },
-            },
-        },
-        "mini": {
-            "description": "Mini set",
-            "tools": {
-                "docs": {"project_dir": "mini", "files": ["README.md", "docs/*.md"]},
-            },
-        },
-    }
-}
-
-HUB_FILES = {
-    "full/README.md": "# Full\n",
-    "full/docs/a.md": "doc a\n",
-    "full/CLAUDE.md": "hub instructions\n",
-    "full/.vscode/settings.json": '{"a": 1}\n',
-    "mini/README.md": "# Mini\n",
-    "mini/docs/a.md": "doc a\n",
-    "mini/docs/only_mini.md": "only mini\n",
-}
-
-Run = Callable[..., Result]
-
-
-@pytest.fixture
-def hub(tmp_path: Path) -> Path:
-    """2 つの環境セットを定義した Hub。"""
-    hub_dir = tmp_path / "hub"
-    hub_dir.mkdir()
-    (hub_dir / "config.yaml").write_text(yaml.safe_dump(HUB_CONFIG, sort_keys=False))
-    for relative, content in HUB_FILES.items():
-        path = hub_dir / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-    return hub_dir
-
-
-@pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """カレントディレクトリにした空のプロジェクト。グローバル設定は無い。"""
-    project_dir = tmp_path / "project"
-    project_dir.mkdir()
-    monkeypatch.chdir(project_dir)
-    monkeypatch.setattr(
-        ProjectConfig, "GLOBAL_CONFIG_PATH", tmp_path / "home" / "dotconfig-hub.yaml"
-    )
-    return project_dir
-
-
-@pytest.fixture
-def run() -> Run:
-    """CLI を引数と標準入力つきで実行する。"""
-
-    def invoke(*args: str, input: str = "") -> Result:
-        return CliRunner().invoke(main, list(args), input=input)
-
-    return invoke
-
-
-@pytest.fixture
-def configured(hub: Path, project: Path, run: Run) -> Path:
-    """Hub を setup 済みのプロジェクト。"""
-    result = run("setup", "--templates-dir", str(hub))
-    assert result.exit_code == 0
-    return project
+from support import HUB_FILES, Run, write_files
 
 
 def active_sets(project: Path) -> List[str]:
@@ -537,6 +451,29 @@ class TestCompare:
         assert "DRY RUN: 3 file(s) would be merged" in result.output
         assert (in_hub / "mini" / "README.md").read_text() == "# Mini\n"
         assert not (in_hub / "mini" / "CLAUDE.md").exists()
+
+    def test_merge_creates_renamed_file_under_hub_side_name(
+        self, hub_dir: Path, run: Run, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """片方のセットにしか無い改名ファイルは、相手側にも Hub 側の名前で作る。"""
+        rename = {"source": ".gitignore.hub", "target": ".gitignore"}
+        config = {
+            "environment_sets": {
+                name: {"tools": {"git": {"project_dir": name, "files": [rename]}}}
+                for name in ("a", "b")
+            }
+        }
+        write_files(
+            hub_dir,
+            {"config.yaml": yaml.safe_dump(config), "a/.gitignore.hub": "*.pyc\n"},
+        )
+        monkeypatch.chdir(hub_dir)
+
+        result = run("compare", "a", "b", "--merge", input="1\n")
+
+        assert result.exit_code == 0
+        assert (hub_dir / "b/.gitignore.hub").read_text() == "*.pyc\n"
+        assert not (hub_dir / "b/.gitignore").exists()
 
     def test_works_from_hub_subdirectory(
         self, in_hub: Path, run: Run, monkeypatch: pytest.MonkeyPatch

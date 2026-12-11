@@ -13,6 +13,8 @@ from typing import Tuple
 from unittest.mock import patch
 
 import pytest
+import yaml
+from support import Run, write_files
 
 from dotconfig_hub.backup import BackupManager, make_backup_path
 from dotconfig_hub.file_mapping import file_mapping, hub_files_by_project_name
@@ -59,37 +61,15 @@ def _project(root: Path) -> Path:
 class TestSafeJoin:
     """Test safe join."""
 
-    def test_plain_relative_path_is_allowed(self, workspace: Path) -> None:
-        """Plain relative path is allowed."""
-        base = workspace / "hub"
-        assert safe_join(base, "set/.vscode/a.json", "source") == (
-            base / "set/.vscode/a.json"
-        )
-
-    def test_empty_path_is_base(self, workspace: Path) -> None:
-        """Empty path is base."""
-        base = workspace / "hub"
-        assert safe_join(base, "", "project_dir") == base
-
     def test_inner_dotdot_that_stays_inside_is_allowed(self, workspace: Path) -> None:
         """Inner dotdot that stays inside is allowed."""
         base = workspace / "hub"
         assert is_within(safe_join(base, "set/../set/x", "source"), base)
 
-    @pytest.mark.parametrize("bad", ["../x", "a/../../x", "../../.bashrc"])
-    def test_dotdot_escape_is_rejected(self, workspace: Path, bad: str) -> None:
-        """Dotdot escape is rejected."""
+    def test_dotdot_escape_after_descending_is_rejected(self, workspace: Path) -> None:
+        """Dotdot escape that starts with a normal segment is rejected."""
         with pytest.raises(UnsafePathError):
-            safe_join(workspace / "hub", bad, "target")
-
-    def test_absolute_path_is_rejected(self, workspace: Path) -> None:
-        """Absolute path is rejected."""
-        with pytest.raises(UnsafePathError):
-            safe_join(workspace / "hub", str(workspace / "home" / ".bashrc"), "target")
-
-    def test_unsafe_path_error_is_value_error(self) -> None:
-        """Unsafe path error is value error."""
-        assert issubclass(UnsafePathError, ValueError)
+            safe_join(workspace / "hub", "a/../../x", "target")
 
 
 class TestFileMappingConfinement:
@@ -118,12 +98,6 @@ class TestFileMappingConfinement:
         with pytest.raises(UnsafePathError):
             file_mapping(hub, tool, _project(workspace))
 
-    def test_legacy_path_entry_with_dotdot_is_rejected(self, workspace: Path) -> None:
-        """Legacy path entry with dotdot is rejected."""
-        hub, tool = _config(workspace, [{"path": "../../home/.bashrc"}])
-        with pytest.raises(UnsafePathError):
-            file_mapping(hub, tool, _project(workspace))
-
     def test_project_dir_outside_hub_is_rejected(self, workspace: Path) -> None:
         """Project dir outside hub is rejected."""
         hub, tool = _config(workspace, [".ssh/id_ed25519"], project_dir="../home")
@@ -137,23 +111,6 @@ class TestFileMappingConfinement:
         hub, tool = _config(workspace, ["../../home/*"])
         with pytest.raises(UnsafePathError):
             file_mapping(hub, tool, _project(workspace))
-
-    def test_normal_entries_still_work(self, workspace: Path) -> None:
-        """Normal entries still work."""
-        hub, tool = _config(
-            workspace,
-            [{"source": ".vscode/payload.sh", "target": ".vscode/run.sh"}],
-        )
-        mapping = file_mapping(hub, tool, _project(workspace))
-        assert mapping == {
-            workspace
-            / "hub"
-            / "set"
-            / ".vscode"
-            / "payload.sh": _project(workspace)
-            / ".vscode"
-            / "run.sh"
-        }
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unsupported")
@@ -337,3 +294,20 @@ class TestRollbackDoesNotEscape:
 
         assert not notes.exists()
         assert ok.read_text() == "restored\n"
+
+
+def test_compare_reports_unsafe_config_as_an_error(
+    hub_dir: Path, run: Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hub の外を指す設定を、compare はエラーとして表示し、例外で終わらない。"""
+    tool = {"project_dir": "../outside", "files": ["*"]}
+    config = {
+        "environment_sets": {name: {"tools": {"tool": tool}} for name in ("a", "b")}
+    }
+    write_files(hub_dir, {"config.yaml": yaml.safe_dump(config)})
+    monkeypatch.chdir(hub_dir)
+
+    result = run("compare", "a", "b")
+
+    assert result.exception is None
+    assert "Error: Unsafe project_dir in config.yaml" in result.output

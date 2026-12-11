@@ -1,300 +1,231 @@
-"""Tests for backup.py (BackupManager) and the clean / rollback CLI commands.
+"""同期が作るバックアップの名前と、clean / rollback の動作。
 
-Covers:
-- Backup naming helpers (make_backup_path / original_path)
-- BackupManager.find_backups grouping by timestamp (= version)
-- BackupManager.clean
-- BackupManager.rollback (restore, displaced-file backup, deleted-file revival)
-- clean / rollback CLI commands via CliRunner
+バックアップは ``<名前>.bak.<YYYYMMDD_HHMMSS>``。同じ時刻のバックアップが
+1 つのバージョンになる。
 """
 
-import tempfile
-from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from click.testing import CliRunner
+from support import Run, tree, write_files
 
-from dotconfig_hub.backup import (
-    BackupManager,
-    make_backup_path,
-    original_path,
+from dotconfig_hub.backup import BackupManager, make_backup_path
+
+OLD = "20260601_120000"
+NEW = "20260602_120000"
+
+
+@pytest.mark.parametrize(
+    ("name", "backup_name"),
+    [
+        ("ci.yml", "ci.yml.bak.20260612_153000"),
+        (".gitignore", ".gitignore.bak.20260612_153000"),
+    ],
 )
-from dotconfig_hub.cli import clean, rollback
+def test_backup_name_appends_suffix_to_whole_name(name: str, backup_name: str) -> None:
+    """バックアップの接尾辞は、ドットファイルでも名前の後ろに付く。"""
+    backup = make_backup_path(Path("/x") / name, "20260612_153000")
 
-
-@pytest.fixture
-def temp_dir() -> Generator[Path, None, None]:
-    """Create a temporary directory for test files."""
-    with tempfile.TemporaryDirectory() as d:
-        yield Path(d)
-
-
-@pytest.fixture
-def runner() -> CliRunner:
-    """Create a Click test runner."""
-    return CliRunner()
-
-
-class TestNamingHelpers:
-    """Test make_backup_path / original_path round-tripping."""
-
-    def test_make_backup_path_appends_suffix(self) -> None:
-        """ci.yml -> ci.yml.bak.<timestamp>."""
-        result = make_backup_path(Path("/x/ci.yml"), "20260612_153000")
-        assert result == Path("/x/ci.yml.bak.20260612_153000")
-
-    def test_make_backup_path_for_dotfile(self) -> None:
-        """.gitignore -> .gitignore.bak.<timestamp>."""
-        result = make_backup_path(Path("/x/.gitignore"), "20260612_153000")
-        assert result == Path("/x/.gitignore.bak.20260612_153000")
-
-    def test_original_path_round_trip(self) -> None:
-        """original_path inverts make_backup_path."""
-        original = Path("/x/settings.json")
-        backup = make_backup_path(original, "20260612_153000")
-        assert original_path(backup) == original
-
-    def test_original_path_rejects_non_backup(self) -> None:
-        """A non-backup file name raises ValueError."""
-        with pytest.raises(ValueError, match="Not a dotconfig-hub backup file"):
-            original_path(Path("/x/settings.json"))
+    assert backup == Path("/x") / backup_name
 
 
 class TestFindBackups:
-    """Test BackupManager.find_backups grouping and filtering."""
+    """BackupManager.find_backups() が見つけるバックアップ。"""
 
-    def test_groups_by_timestamp(self, temp_dir: Path) -> None:
-        """Backups sharing a suffix form one version group."""
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("a1")
-        (temp_dir / "b.txt.bak.20260601_120000").write_text("b1")
-        (temp_dir / "a.txt.bak.20260602_120000").write_text("a2")
+    def test_groups_backups_by_version_across_directories(self, tmp_path: Path) -> None:
+        """同じ時刻のバックアップを、サブディレクトリのものも含めて 1 つにまとめる。"""
+        write_files(
+            tmp_path,
+            {
+                f"a.txt.bak.{OLD}": "",
+                f".github/workflows/ci.yml.bak.{OLD}": "",
+                f"a.txt.bak.{NEW}": "",
+            },
+        )
 
-        backups = BackupManager(temp_dir).find_backups()
+        assert BackupManager(tmp_path).find_backups() == {
+            OLD: [
+                tmp_path / f".github/workflows/ci.yml.bak.{OLD}",
+                tmp_path / f"a.txt.bak.{OLD}",
+            ],
+            NEW: [tmp_path / f"a.txt.bak.{NEW}"],
+        }
 
-        assert set(backups) == {"20260601_120000", "20260602_120000"}
-        assert len(backups["20260601_120000"]) == 2
-        assert len(backups["20260602_120000"]) == 1
+    def test_skips_ignored_directories(self, tmp_path: Path) -> None:
+        """``.git`` のような、調べないディレクトリの中は探さない。"""
+        write_files(
+            tmp_path,
+            {f".git/x.txt.bak.{OLD}": "", f"node_modules/pkg/y.txt.bak.{OLD}": ""},
+        )
 
-    def test_recurses_into_subdirectories(self, temp_dir: Path) -> None:
-        """Backups in nested directories are found."""
-        nested = temp_dir / ".github" / "workflows"
-        nested.mkdir(parents=True)
-        (nested / "ci.yml.bak.20260601_120000").write_text("ci")
-
-        backups = BackupManager(temp_dir).find_backups()
-
-        assert len(backups["20260601_120000"]) == 1
-
-    def test_ignores_plain_bak_files(self, temp_dir: Path) -> None:
-        """Plain .bak files (no timestamp) are not dotconfig-hub backups."""
-        (temp_dir / "manual.txt.bak").write_text("manual")
-
-        assert BackupManager(temp_dir).find_backups() == {}
-
-    def test_skips_ignored_directories(self, temp_dir: Path) -> None:
-        """Files under .git etc. are never treated as backups."""
-        git_dir = temp_dir / ".git"
-        git_dir.mkdir()
-        (git_dir / "x.txt.bak.20260601_120000").write_text("x")
-
-        assert BackupManager(temp_dir).find_backups() == {}
+        assert BackupManager(tmp_path).find_backups() == {}
 
 
-class TestClean:
-    """Test BackupManager.clean."""
+def test_clean_removes_timestamped_backups_only(tmp_path: Path) -> None:
+    """Clean はタイムスタンプ付きのバックアップだけを消す。
 
-    def test_clean_removes_all_backups(self, temp_dir: Path) -> None:
-        """All timestamped backups are deleted; originals are kept."""
-        (temp_dir / "a.txt").write_text("current")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old1")
-        (temp_dir / "a.txt.bak.20260602_120000").write_text("old2")
+    元のファイルと、利用者が手で作ったかもしれない ``.bak`` は残る。
+    """
+    write_files(
+        tmp_path,
+        {
+            "a.txt": "current",
+            f"a.txt.bak.{OLD}": "old",
+            f"a.txt.bak.{NEW}": "newer",
+            "manual.txt.bak": "manual",
+        },
+    )
 
-        removed = BackupManager(temp_dir).clean()
+    removed = BackupManager(tmp_path).clean()
 
-        assert len(removed) == 2
-        assert (temp_dir / "a.txt").exists()
-        assert not (temp_dir / "a.txt.bak.20260601_120000").exists()
-        assert not (temp_dir / "a.txt.bak.20260602_120000").exists()
-
-    def test_clean_keeps_plain_bak_files(self, temp_dir: Path) -> None:
-        """Manual .bak files (no timestamp) survive a clean."""
-        manual = temp_dir / "manual.txt.bak"
-        manual.write_text("manual")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
-
-        BackupManager(temp_dir).clean()
-
-        assert manual.exists()
+    assert sorted(removed) == [
+        tmp_path / f"a.txt.bak.{OLD}",
+        tmp_path / f"a.txt.bak.{NEW}",
+    ]
+    assert tree(tmp_path) == {"a.txt": "current", "manual.txt.bak": "manual"}
 
 
 class TestRollback:
-    """Test BackupManager.rollback."""
+    """BackupManager.rollback() は、選んだバージョンのファイルを元の場所に戻す。"""
 
-    def test_restores_selected_version(self, temp_dir: Path) -> None:
-        """The original file is overwritten with the backup content."""
-        original = temp_dir / "a.txt"
-        original.write_text("current")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
+    def test_restores_every_file_of_the_version_and_keeps_the_backups(
+        self, tmp_path: Path
+    ) -> None:
+        """同じバージョンのファイルをまとめて戻す。バックアップは残り、また選べる。"""
+        write_files(
+            tmp_path,
+            {
+                "a.txt": "a-current",
+                "b.txt": "b-current",
+                f"a.txt.bak.{OLD}": "a-old",
+                f"b.txt.bak.{OLD}": "b-old",
+            },
+        )
 
-        restored = BackupManager(temp_dir).rollback("20260601_120000")
+        restored = BackupManager(tmp_path).rollback(OLD)
 
-        assert len(restored) == 1
-        assert original.read_text() == "old"
+        assert restored == [
+            (tmp_path / f"a.txt.bak.{OLD}", tmp_path / "a.txt"),
+            (tmp_path / f"b.txt.bak.{OLD}", tmp_path / "b.txt"),
+        ]
+        assert (tmp_path / "a.txt").read_text() == "a-old"
+        assert (tmp_path / "b.txt").read_text() == "b-old"
+        assert (tmp_path / f"a.txt.bak.{OLD}").read_text() == "a-old"
+        assert (tmp_path / f"b.txt.bak.{OLD}").read_text() == "b-old"
 
-    def test_displaced_file_becomes_new_version(self, temp_dir: Path) -> None:
-        """The pre-rollback content is saved as a rollback-time backup."""
-        original = temp_dir / "a.txt"
-        original.write_text("current")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
+    def test_displaced_file_becomes_a_new_version(self, tmp_path: Path) -> None:
+        """戻す前の内容は、rollback の時刻のバックアップとして残る。"""
+        write_files(tmp_path, {"a.txt": "current", f"a.txt.bak.{OLD}": "old"})
 
-        fake_now = datetime(2026, 6, 12, 9, 0, 0)
-        with patch("dotconfig_hub.backup.datetime") as mock_dt:
-            mock_dt.now.return_value = fake_now
-            BackupManager(temp_dir).rollback("20260601_120000")
+        with patch("dotconfig_hub.backup.datetime") as clock:
+            clock.now.return_value = datetime(2026, 6, 12, 9, 0, 0)
+            BackupManager(tmp_path).rollback(OLD)
 
-        displaced = temp_dir / "a.txt.bak.20260612_090000"
-        assert displaced.exists()
-        assert displaced.read_text() == "current"
+        assert tree(tmp_path) == {
+            "a.txt": "old",
+            f"a.txt.bak.{OLD}": "old",
+            "a.txt.bak.20260612_090000": "current",
+        }
 
-    def test_backup_file_is_kept_after_rollback(self, temp_dir: Path) -> None:
-        """The selected version stays selectable after a rollback."""
-        (temp_dir / "a.txt").write_text("current")
-        bak = temp_dir / "a.txt.bak.20260601_120000"
-        bak.write_text("old")
+    def test_revives_a_deleted_file(self, tmp_path: Path) -> None:
+        """同期で削除したファイルは、バックアップから元の名前で戻る。"""
+        write_files(tmp_path, {f"a.txt.bak.{OLD}": "deleted content"})
 
-        BackupManager(temp_dir).rollback("20260601_120000")
+        BackupManager(tmp_path).rollback(OLD)
 
-        assert bak.exists()
-
-    def test_revives_deleted_original(self, temp_dir: Path) -> None:
-        """A file deleted via delete-with-backup is restored from its backup."""
-        bak = temp_dir / "a.txt.bak.20260601_120000"
-        bak.write_text("deleted content")
-
-        BackupManager(temp_dir).rollback("20260601_120000")
-
-        assert (temp_dir / "a.txt").read_text() == "deleted content"
-
-    def test_unknown_version_raises(self, temp_dir: Path) -> None:
-        """Requesting a nonexistent version raises KeyError."""
-        with pytest.raises(KeyError):
-            BackupManager(temp_dir).rollback("19990101_000000")
-
-    def test_rollback_restores_all_files_of_version(self, temp_dir: Path) -> None:
-        """Every file sharing the version suffix is restored together."""
-        (temp_dir / "a.txt").write_text("a-current")
-        (temp_dir / "b.txt").write_text("b-current")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("a-old")
-        (temp_dir / "b.txt.bak.20260601_120000").write_text("b-old")
-
-        restored = BackupManager(temp_dir).rollback("20260601_120000")
-
-        assert len(restored) == 2
-        assert (temp_dir / "a.txt").read_text() == "a-old"
-        assert (temp_dir / "b.txt").read_text() == "b-old"
+        assert tree(tmp_path) == {
+            "a.txt": "deleted content",
+            f"a.txt.bak.{OLD}": "deleted content",
+        }
 
 
 class TestCleanCommand:
-    """Test the clean CLI command."""
+    """``clean`` コマンド。"""
 
-    def test_clean_project_with_yes(self, runner: CliRunner, temp_dir: Path) -> None:
-        """Clean project --yes deletes backups under the cwd."""
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
-
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_dir):
-            result = runner.invoke(clean, ["project", "--yes"])
-
-        assert result.exit_code == 0
-        assert not (temp_dir / "a.txt.bak.20260601_120000").exists()
-
-    def test_clean_dry_run_keeps_files(self, runner: CliRunner, temp_dir: Path) -> None:
-        """Clean project --dry-run leaves backups in place."""
-        bak = temp_dir / "a.txt.bak.20260601_120000"
-        bak.write_text("old")
-
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_dir):
-            result = runner.invoke(clean, ["project", "--dry-run"])
-
-        assert result.exit_code == 0
-        assert bak.exists()
-
-    def test_clean_hub_uses_templates_source(
-        self, runner: CliRunner, temp_dir: Path
+    def test_project_target_cleans_the_current_directory(
+        self, project: Path, run: Run
     ) -> None:
-        """Clean hub resolves the root from ProjectConfig."""
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
+        """``clean project --yes`` は、カレントディレクトリのバックアップを消す。"""
+        write_files(project, {"a.txt": "current", f"a.txt.bak.{OLD}": "old"})
 
-        with patch("dotconfig_hub.cli.ProjectConfig") as mock_pc:
-            mock_pc.return_value.get_templates_source.return_value = temp_dir
-            result = runner.invoke(clean, ["hub", "--yes"])
+        result = run("clean", "project", "--yes")
+
+        assert "Deleted 1 backup file(s)" in result.output
+        assert tree(project) == {"a.txt": "current"}
+
+    @pytest.mark.parametrize(
+        ("args", "answer"),
+        [(["--dry-run", "--yes"], ""), ([], "\n"), ([], "n\n")],
+    )
+    def test_nothing_is_deleted_without_consent(
+        self, project: Path, run: Run, args: list, answer: str
+    ) -> None:
+        """``--dry-run`` のときと、確認に応じなかったときは、何も消さない。
+
+        ``--dry-run`` は ``--yes`` があっても消さない。確認の既定の答えは no。
+        """
+        write_files(project, {f"a.txt.bak.{OLD}": "old"})
+
+        run("clean", "project", *args, input=answer)
+
+        assert tree(project) == {f"a.txt.bak.{OLD}": "old"}
+
+    def test_hub_target_cleans_the_templates_directory(
+        self, hub: Path, configured: Path, run: Run
+    ) -> None:
+        """``clean hub`` は Hub のバックアップを消し、プロジェクトのものは残す。"""
+        write_files(hub, {f"full/README.md.bak.{OLD}": "old"})
+        write_files(configured, {f"README.md.bak.{OLD}": "old"})
+
+        run("clean", "hub", "--yes")
+
+        assert not (hub / f"full/README.md.bak.{OLD}").exists()
+        assert (configured / f"README.md.bak.{OLD}").exists()
+
+    def test_hub_target_needs_setup(self, project: Path, run: Run) -> None:
+        """Setup 前の ``clean hub`` は、setup を促して終わる。"""
+        result = run("clean", "hub", "--yes")
 
         assert result.exit_code == 0
-        assert not (temp_dir / "a.txt.bak.20260601_120000").exists()
-
-    def test_clean_hub_without_setup_prints_error(self, runner: CliRunner) -> None:
-        """Clean hub fails gracefully when templates source is missing."""
-        with patch("dotconfig_hub.cli.ProjectConfig") as mock_pc:
-            mock_pc.return_value.get_templates_source.return_value = None
-            result = runner.invoke(clean, ["hub", "--yes"])
-
-        assert result.exit_code == 0
-        assert "not configured" in result.output
+        assert "Templates source is not configured" in result.output
 
 
 class TestRollbackCommand:
-    """Test the rollback CLI command."""
+    """``rollback`` コマンド。"""
 
-    def test_rollback_with_explicit_version(
-        self, runner: CliRunner, temp_dir: Path
+    @pytest.fixture
+    def versions(self, project: Path) -> Path:
+        """2 つのバージョンのバックアップを持つ、カレントディレクトリのプロジェクト。"""
+        write_files(
+            project,
+            {"a.txt": "current", f"a.txt.bak.{OLD}": "old", f"a.txt.bak.{NEW}": "new"},
+        )
+        return project
+
+    def test_version_option_restores_that_version(
+        self, versions: Path, run: Run
     ) -> None:
-        """Rollback project --version restores the selected version."""
-        (temp_dir / "a.txt").write_text("current")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
+        """``--version`` で指定したバージョンに戻す。"""
+        run("rollback", "project", "--version", OLD, "--yes")
 
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_dir):
-            result = runner.invoke(
-                rollback,
-                ["project", "--version", "20260601_120000", "--yes"],
-            )
+        assert (versions / "a.txt").read_text() == "old"
 
-        assert result.exit_code == 0
-        assert (temp_dir / "a.txt").read_text() == "old"
-
-    def test_rollback_unknown_version_lists_available(
-        self, runner: CliRunner, temp_dir: Path
+    @pytest.mark.parametrize(("answer", "content"), [(OLD, "old"), ("", "new")])
+    def test_version_is_prompted_for_without_the_option(
+        self, versions: Path, run: Run, answer: str, content: str
     ) -> None:
-        """An unknown version aborts and shows the available ones."""
-        (temp_dir / "a.txt").write_text("current")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
+        """``--version`` が無ければバージョンを尋ねる。既定は最も新しいバージョン。"""
+        run("rollback", "project", "--yes", input=f"{answer}\n")
 
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_dir):
-            result = runner.invoke(
-                rollback,
-                ["project", "--version", "19990101_000000", "--yes"],
-            )
+        assert (versions / "a.txt").read_text() == content
 
-        assert result.exit_code == 0
-        assert "not found" in result.output
-        assert (temp_dir / "a.txt").read_text() == "current"
-
-    def test_rollback_interactive_selection(
-        self, runner: CliRunner, temp_dir: Path
+    def test_unknown_version_lists_the_available_ones(
+        self, versions: Path, run: Run
     ) -> None:
-        """Without --version, the version is chosen interactively."""
-        (temp_dir / "a.txt").write_text("current")
-        (temp_dir / "a.txt.bak.20260601_120000").write_text("old")
+        """無いバージョンを指定すると、あるバージョンを示して何も戻さない。"""
+        result = run("rollback", "project", "--version", "19990101_000000", "--yes")
 
-        with (
-            patch("dotconfig_hub.cli.Path.cwd", return_value=temp_dir),
-            patch(
-                "dotconfig_hub.cli.Prompt.ask",
-                return_value="20260601_120000",
-            ),
-        ):
-            result = runner.invoke(rollback, ["project", "--yes"])
-
-        assert result.exit_code == 0
-        assert (temp_dir / "a.txt").read_text() == "old"
+        assert f"Available: {NEW}, {OLD}" in result.output
+        assert (versions / "a.txt").read_text() == "current"

@@ -1,396 +1,260 @@
-"""Tests for dotconfig-hub CLI setup command."""
+"""setup と global-config のコマンドと、2 つの設定の組み合わせ方。
 
-import os
-import tempfile
-from collections.abc import Generator
+``setup`` は、テンプレートのディレクトリをプロジェクトの dotconfig-hub.yaml に
+保存する。``global-config`` は既定値をグローバル設定に保存する。既定値は
+``setup`` が提案し、プロジェクトの設定に無い項目を補う。
+"""
+
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from typing import List, Optional
 
 import pytest
 import yaml
-from click.testing import CliRunner
+from support import Run, write_files
 
-from dotconfig_hub.cli import setup
+from dotconfig_hub.project_config import ProjectConfig
 
-
-@pytest.fixture
-def runner() -> CliRunner:
-    """Create a Click test runner."""
-    return CliRunner()
+OTHER_HUB_CONFIG = {"environment_sets": {"solo": {"tools": {}}}}
 
 
 @pytest.fixture
-def temp_templates_dir() -> Generator[Path, None, None]:
-    """Create a temporary templates directory with valid config.yaml."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        templates_dir = Path(temp_dir)
-
-        # Create valid config.yaml
-        config_content = {
-            "environment_sets": {
-                "my_project_init_template": {
-                    "description": "Complete project initialization template",
-                    "tools": {
-                        "claude_config": {
-                            "project_dir": "my_project_init_template",
-                            "files": [".claude/CLAUDE.md"],
-                        }
-                    },
-                }
-            }
-        }
-
-        config_file = templates_dir / "config.yaml"
-        with open(config_file, "w", encoding="utf-8") as f:
-            yaml.dump(config_content, f, default_flow_style=False)
-
-        yield templates_dir
+def other_hub(tmp_path: Path) -> Path:
+    """環境セット ``solo`` だけを持つ、2 つめの Hub。"""
+    path = tmp_path / "other_hub"
+    write_files(path, {"config.yaml": yaml.safe_dump(OTHER_HUB_CONFIG)})
+    return path
 
 
-@pytest.fixture
-def temp_project_dir() -> Generator[Path, None, None]:
-    """Create a temporary project directory."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        project_dir = Path(temp_dir)
-        yield project_dir
+def saved(config_file: Path) -> dict:
+    """保存された設定の内容。テンプレートのディレクトリは Path にして返す。"""
+    data = yaml.safe_load(config_file.read_text())
+    data["templates_source"] = Path(data["templates_source"]).expanduser()
+    return data
 
 
-@pytest.fixture
-def mock_project_config() -> MagicMock:
-    """Create a mock ProjectConfig instance."""
-    mock_config = MagicMock()
-    mock_config.exists.return_value = False
-    mock_config.config_path = Path("/tmp/test/dotconfig-hub.yaml")
-    mock_config.get_global_templates_source.return_value = None
-    mock_config.get_global_environment_sets.return_value = []
-    return mock_config
+def write_global_config(path: Path, source: Path, env_sets: List[str]) -> None:
+    """テンプレートのディレクトリと既定の環境セットを持つグローバル設定を書く。"""
+    content = {"templates_source": str(source), "active_environment_sets": env_sets}
+    write_files(path.parent, {path.name: yaml.safe_dump(content)})
 
 
-class TestSetupCommandWithOption:
-    """Test setup command with --templates-dir option."""
+class TestSetup:
+    """``setup`` は、テンプレートのディレクトリを確かめてプロジェクトに保存する。"""
 
-    def test_setup_with_valid_templates_dir(
-        self,
-        runner: CliRunner,
-        temp_templates_dir: Path,
-        temp_project_dir: Path,
-        mock_project_config: MagicMock,
+    def test_option_saves_the_templates_directory(
+        self, hub: Path, project: Path, run: Run
     ) -> None:
-        """Test setup command with valid templates directory."""
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            with patch(
-                "dotconfig_hub.cli.ProjectConfig", return_value=mock_project_config
-            ):
-                result = runner.invoke(
-                    setup, ["--templates-dir", str(temp_templates_dir)]
-                )
+        """``--templates-dir`` の環境セットを表示し、そのディレクトリを保存する。"""
+        result = run("setup", "--templates-dir", str(hub))
 
-        assert result.exit_code == 0
-        assert "Templates source configured" in result.output
-        assert "Found 1 environment sets" in result.output
+        assert "Found 2 environment sets: full, mini" in result.output
+        assert saved(project / "dotconfig-hub.yaml")["templates_source"] == hub
 
-        # Verify ProjectConfig methods were called
-        mock_project_config.exists.assert_called_once()
-        # Check that set_templates_source was called with the resolved path
-        call_args = mock_project_config.set_templates_source.call_args[0][0]
-        assert call_args.resolve() == temp_templates_dir.resolve()
-        mock_project_config.save_config.assert_called_once()
-
-    def test_setup_with_nonexistent_templates_dir(
-        self, runner: CliRunner, temp_project_dir: Path
+    @pytest.mark.parametrize(
+        "answers",
+        ["{hub}\n", '"{hub}"\n', "\n{hub}\n", "{hub}/missing\ny\n{hub}\n"],
+        ids=["path", "quoted path", "empty then path", "wrong path then retry"],
+    )
+    def test_prompt_asks_until_a_directory_is_entered(
+        self, hub: Path, project: Path, run: Run, answers: str
     ) -> None:
-        """Test setup command with non-existent templates directory."""
-        nonexistent_dir = "/path/that/does/not/exist"
+        """オプションが無ければパスを尋ねる。引用符で囲んだパスも受け付ける。"""
+        run("setup", input=answers.format(hub=hub))
 
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            result = runner.invoke(setup, ["--templates-dir", nonexistent_dir])
+        assert saved(project / "dotconfig-hub.yaml")["templates_source"] == hub
 
-        # Should fail due to click.Path(exists=True) validation
-        assert result.exit_code != 0
-        assert "does not exist" in result.output
-
-    def test_setup_with_quoted_path(
-        self, runner: CliRunner, temp_templates_dir: Path, temp_project_dir: Path
+    def test_path_under_home_is_accepted_and_saved_with_tilde(
+        self, hub: Path, project: Path, run: Run, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Test setup command with quoted path (tests the original issue)."""
-        quoted_path = f'"{temp_templates_dir}"'
+        """入力の ``~`` を展開し、保存するパスは ``~`` から始める。"""
+        monkeypatch.setenv("HOME", str(hub.parent))
 
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            # This should fail with current implementation due to click validation
-            result = runner.invoke(setup, ["--templates-dir", quoted_path])
-            assert result.exit_code != 0
+        run("setup", input=f"~/{hub.name}\n")
 
-    def test_setup_with_tilde_path(
-        self,
-        runner: CliRunner,
-        temp_project_dir: Path,
-        mock_project_config: MagicMock,
+        config = yaml.safe_load((project / "dotconfig-hub.yaml").read_text())
+        assert config["templates_source"] == f"~/{hub.name}"
+
+    def test_declining_to_retry_cancels(
+        self, hub: Path, project: Path, run: Run
     ) -> None:
-        """Test setup command with tilde path expansion."""
-        # This test demonstrates that the current implementation fails with tilde paths
-        # due to Click's path validation before expansion
-        with tempfile.TemporaryDirectory() as home_dir:
-            templates_dir = Path(home_dir) / "templates"
-            templates_dir.mkdir()
+        """誤ったパスのあと、やり直しを断ると何も保存しない。"""
+        result = run("setup", input=f"{hub}/missing\nn\n")
 
-            # Create valid config.yaml
-            config_content = {
-                "environment_sets": {
-                    "test_env": {"description": "Test environment", "tools": {}}
-                }
-            }
-            config_file = templates_dir / "config.yaml"
-            with open(config_file, "w", encoding="utf-8") as f:
-                yaml.dump(config_content, f)
-
-            with patch.dict(os.environ, {"HOME": home_dir}):
-                with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-                    with patch(
-                        "dotconfig_hub.cli.ProjectConfig",
-                        return_value=mock_project_config,
-                    ):
-                        result = runner.invoke(
-                            setup, ["--templates-dir", "~/templates"]
-                        )
-
-            # Currently fails due to Click validation, would need CLI modification to support
-            assert result.exit_code != 0
-            assert "does not exist" in result.output
-
-
-class TestSetupCommandInteractive:
-    """Test setup command interactive prompts."""
-
-    @patch("dotconfig_hub.cli.Prompt.ask")
-    def test_setup_interactive_valid_path(
-        self,
-        mock_prompt: MagicMock,
-        runner: CliRunner,
-        temp_templates_dir: Path,
-        temp_project_dir: Path,
-        mock_project_config: MagicMock,
-    ) -> None:
-        """Test interactive setup with valid path input."""
-        mock_prompt.return_value = str(temp_templates_dir)
-
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            with patch(
-                "dotconfig_hub.cli.ProjectConfig", return_value=mock_project_config
-            ):
-                result = runner.invoke(setup)
-
-        assert result.exit_code == 0
-        assert "Templates source configured" in result.output
-        mock_prompt.assert_called_once_with("Templates directory path")
-
-    @patch("dotconfig_hub.cli.Prompt.ask")
-    @patch("dotconfig_hub.cli.Confirm.ask")
-    def test_setup_interactive_invalid_then_valid_path(
-        self,
-        mock_confirm: MagicMock,
-        mock_prompt: MagicMock,
-        runner: CliRunner,
-        temp_templates_dir: Path,
-        temp_project_dir: Path,
-        mock_project_config: MagicMock,
-    ) -> None:
-        """Test interactive setup with invalid path first, then valid path."""
-        mock_prompt.side_effect = ["/invalid/path", str(temp_templates_dir)]
-        mock_confirm.return_value = True  # Try again
-
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            with patch(
-                "dotconfig_hub.cli.ProjectConfig", return_value=mock_project_config
-            ):
-                result = runner.invoke(setup)
-
-        assert result.exit_code == 0
-        assert "Templates source configured" in result.output
-        assert mock_prompt.call_count == 2
-        mock_confirm.assert_called_once()
-
-    @patch("dotconfig_hub.cli.Prompt.ask")
-    @patch("dotconfig_hub.cli.Confirm.ask")
-    def test_setup_interactive_cancel_after_invalid_path(
-        self,
-        mock_confirm: MagicMock,
-        mock_prompt: MagicMock,
-        runner: CliRunner,
-        temp_project_dir: Path,
-    ) -> None:
-        """Test interactive setup cancellation after invalid path."""
-        mock_prompt.return_value = "/invalid/path"
-        mock_confirm.return_value = False  # Don't try again
-
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            result = runner.invoke(setup)
-
-        assert result.exit_code == 0
         assert "Setup cancelled" in result.output
-        mock_confirm.assert_called_once()
+        assert not (project / "dotconfig-hub.yaml").exists()
 
-    @patch("dotconfig_hub.cli.Prompt.ask")
-    def test_setup_interactive_quoted_path(
+    @pytest.mark.parametrize(
+        ("config_yaml", "message"),
+        [
+            (None, "config.yaml not found"),
+            ("other_key: {}\n", "Invalid config.yaml format"),
+            ("environment_sets: [unclosed\n", "Error reading templates config"),
+        ],
+        ids=["no config.yaml", "no environment_sets", "malformed YAML"],
+    )
+    def test_directory_without_a_usable_config_is_not_saved(
         self,
-        mock_prompt: MagicMock,
-        runner: CliRunner,
-        temp_templates_dir: Path,
-        temp_project_dir: Path,
-        mock_project_config: MagicMock,
+        hub_dir: Path,
+        project: Path,
+        run: Run,
+        config_yaml: Optional[str],
+        message: str,
     ) -> None:
-        """Test interactive setup with quoted path input."""
-        quoted_path = f'"{temp_templates_dir}"'
-        mock_prompt.return_value = quoted_path
+        """環境セットを定義した config.yaml が無いディレクトリは、保存しない。"""
+        if config_yaml is not None:
+            write_files(hub_dir, {"config.yaml": config_yaml})
 
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            with patch(
-                "dotconfig_hub.cli.ProjectConfig", return_value=mock_project_config
-            ):
-                result = runner.invoke(setup)
+        result = run("setup", "--templates-dir", str(hub_dir))
 
-        # Should handle quoted paths correctly in prompt
-        assert result.exit_code == 0
-        assert "Templates source configured" in result.output
+        assert message in result.output
+        assert not (project / "dotconfig-hub.yaml").exists()
 
-    @patch("dotconfig_hub.cli.Prompt.ask")
-    def test_setup_interactive_empty_input(
-        self, mock_prompt: MagicMock, runner: CliRunner, temp_project_dir: Path
-    ) -> None:
-        """Test interactive setup with empty input."""
-        mock_prompt.side_effect = [
-            "",
-            "  ",
-            str(temp_project_dir),
-        ]  # Empty, whitespace, then valid
-
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            runner.invoke(setup)
-
-        # Should prompt multiple times for empty/whitespace input
-        assert mock_prompt.call_count >= 2
-
-
-class TestSetupCommandValidation:
-    """Test setup command validation logic."""
-
-    def test_setup_missing_config_yaml(
-        self, runner: CliRunner, temp_project_dir: Path
-    ) -> None:
-        """Test setup with directory missing config.yaml."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            empty_dir = Path(temp_dir)
-
-            with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-                result = runner.invoke(setup, ["--templates-dir", str(empty_dir)])
-
-            assert result.exit_code == 0  # Command doesn't fail, but shows error
-            assert "config.yaml not found" in result.output
-
-    def test_setup_invalid_config_yaml(
-        self, runner: CliRunner, temp_project_dir: Path
-    ) -> None:
-        """Test setup with invalid config.yaml format."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            templates_dir = Path(temp_dir)
-
-            # Create invalid config.yaml (missing environment_sets)
-            config_file = templates_dir / "config.yaml"
-            with open(config_file, "w", encoding="utf-8") as f:
-                yaml.dump({"invalid": "config"}, f)
-
-            with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-                result = runner.invoke(setup, ["--templates-dir", str(templates_dir)])
-
-            assert result.exit_code == 0  # Command doesn't fail, but shows error
-            assert "Invalid config.yaml format" in result.output
-
-    def test_setup_malformed_config_yaml(
-        self, runner: CliRunner, temp_project_dir: Path
-    ) -> None:
-        """Test setup with malformed YAML file."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            templates_dir = Path(temp_dir)
-
-            # Create malformed YAML file
-            config_file = templates_dir / "config.yaml"
-            with open(config_file, "w", encoding="utf-8") as f:
-                f.write("invalid: yaml: content: [")
-
-            with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-                result = runner.invoke(setup, ["--templates-dir", str(templates_dir)])
-
-            assert result.exit_code == 0  # Command doesn't fail, but shows error
-            assert "Error reading templates config" in result.output
-
-
-class TestSetupCommandOverride:
-    """Test setup command override behavior."""
-
-    @patch("dotconfig_hub.cli.Confirm.ask")
-    def test_setup_override_existing_config(
+    @pytest.mark.parametrize(("answer", "kept"), [("y", "other_hub"), ("n", "hub")])
+    def test_replacing_a_configured_directory_needs_confirmation(
         self,
-        mock_confirm: MagicMock,
-        runner: CliRunner,
-        temp_templates_dir: Path,
-        temp_project_dir: Path,
+        hub: Path,
+        other_hub: Path,
+        configured: Path,
+        run: Run,
+        answer: str,
+        kept: str,
     ) -> None:
-        """Test setup command overriding existing configuration."""
-        mock_confirm.return_value = True  # Confirm override
+        """保存済みと違うディレクトリは、確認に応じたときだけ置き換える。"""
+        run("setup", "--templates-dir", str(other_hub), input=f"{answer}\n")
 
-        # Create mock existing config
-        mock_project_config = MagicMock()
-        mock_project_config.exists.return_value = True
-        mock_project_config.get_templates_source.return_value = Path(
-            "/other/templates/dir"
+        expected = {"hub": hub, "other_hub": other_hub}[kept]
+        assert saved(configured / "dotconfig-hub.yaml")["templates_source"] == expected
+
+
+class TestSetupWithGlobalDefaults:
+    """``setup`` は、グローバル設定のテンプレートのディレクトリを提案する。"""
+
+    def test_accepted_defaults_are_saved_for_the_project(
+        self, hub: Path, project: Path, run: Run, global_config_path: Path
+    ) -> None:
+        """提案を受け入れると、そのディレクトリと既定の環境セットを保存する。"""
+        write_global_config(global_config_path, hub, ["mini"])
+
+        result = run("setup", input="y\n")
+
+        assert "Default environment sets: mini" in result.output
+        config = saved(project / "dotconfig-hub.yaml")
+        assert config["templates_source"] == hub
+        assert config["active_environment_sets"] == ["mini"]
+
+    def test_declined_defaults_fall_back_to_the_prompt(
+        self,
+        hub: Path,
+        other_hub: Path,
+        project: Path,
+        run: Run,
+        global_config_path: Path,
+    ) -> None:
+        """提案を断るとパスを尋ね、入力されたパスを保存する。"""
+        write_global_config(global_config_path, hub, [])
+
+        run("setup", input=f"n\n{other_hub}\n")
+
+        assert saved(project / "dotconfig-hub.yaml")["templates_source"] == other_hub
+
+    def test_option_takes_precedence_without_asking(
+        self,
+        hub: Path,
+        other_hub: Path,
+        project: Path,
+        run: Run,
+        global_config_path: Path,
+    ) -> None:
+        """``--templates-dir`` があれば、提案せずにそのディレクトリを使う。"""
+        write_global_config(global_config_path, hub, [])
+
+        result = run("setup", "--templates-dir", str(other_hub))
+
+        assert "Use these defaults?" not in result.output
+        assert saved(project / "dotconfig-hub.yaml")["templates_source"] == other_hub
+
+
+class TestGlobalConfig:
+    """``global-config`` は、``setup`` が提案する既定値を保存する。"""
+
+    def test_options_are_saved(
+        self, hub: Path, project: Path, run: Run, global_config_path: Path
+    ) -> None:
+        """ディレクトリと、カンマ区切りの環境セットをグローバル設定に保存する。"""
+        run("global-config", "--templates-dir", str(hub), "--env-sets", "full, mini")
+
+        config = saved(global_config_path)
+        assert config["templates_source"] == hub
+        assert config["active_environment_sets"] == ["full", "mini"]
+
+    def test_values_are_prompted_for_without_options(
+        self, hub: Path, project: Path, run: Run, global_config_path: Path
+    ) -> None:
+        """オプションが無ければ、ディレクトリも環境セットも尋ねる。"""
+        run("global-config", input=f"{hub}\nmini\n")
+
+        config = saved(global_config_path)
+        assert config["templates_source"] == hub
+        assert config["active_environment_sets"] == ["mini"]
+
+    def test_existing_values_are_kept_unless_changed(
+        self, hub: Path, project: Path, run: Run, global_config_path: Path
+    ) -> None:
+        """既にある値を 1 つずつ示す。既定の答えは、その値を残す。"""
+        write_global_config(global_config_path, hub, ["mini"])
+
+        run("global-config", input="\ny\nfull\n")
+
+        config = saved(global_config_path)
+        assert config["templates_source"] == hub
+        assert config["active_environment_sets"] == ["full"]
+
+    def test_unknown_environment_set_is_refused(
+        self, hub: Path, project: Path, run: Run, global_config_path: Path
+    ) -> None:
+        """Hub に無い環境セットは、その名前を示して何も保存しない。"""
+        result = run(
+            "global-config", "--templates-dir", str(hub), "--env-sets", "full,nope"
         )
-        mock_project_config.config_path = temp_project_dir / "dotconfig-hub.yaml"
 
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            with patch(
-                "dotconfig_hub.cli.ProjectConfig", return_value=mock_project_config
-            ):
-                result = runner.invoke(
-                    setup, ["--templates-dir", str(temp_templates_dir)]
-                )
+        assert "Invalid environment sets: nope" in result.output
+        assert "Available sets: full, mini" in result.output
+        assert not global_config_path.exists()
 
-        assert result.exit_code == 0
-        assert "Templates source configured" in result.output
-        mock_confirm.assert_called_once()
-        # Check that set_templates_source was called with the resolved path
-        call_args = mock_project_config.set_templates_source.call_args[0][0]
-        assert call_args.resolve() == temp_templates_dir.resolve()
-        mock_project_config.save_config.assert_called_once()
 
-    @patch("dotconfig_hub.cli.Confirm.ask")
-    def test_setup_cancel_override(
-        self,
-        mock_confirm: MagicMock,
-        runner: CliRunner,
-        temp_templates_dir: Path,
-        temp_project_dir: Path,
+class TestConfigPrecedence:
+    """プロジェクトの設定とグローバル設定の組み合わせ方。"""
+
+    def test_project_config_wins_and_global_config_fills_the_rest(
+        self, hub: Path, project_dir: Path, global_config_path: Path
     ) -> None:
-        """Test setup command cancelling override of existing configuration."""
-        mock_confirm.return_value = False  # Don't override
+        """プロジェクトの設定にある項目はそれを使い、無い項目はグローバル設定で補う。"""
+        write_global_config(global_config_path, hub, ["mini"])
+        project_config = {"active_environment_sets": ["full"]}
+        write_files(project_dir, {"dotconfig-hub.yaml": yaml.safe_dump(project_config)})
 
-        # Create mock existing config
-        mock_project_config = MagicMock()
-        mock_project_config.exists.return_value = True
-        mock_project_config.get_templates_source.return_value = Path(
-            "/other/templates/dir"
+        config = ProjectConfig(project_dir)
+
+        assert config.get_templates_source() == hub
+        assert config.get_active_environment_sets() == ["full"]
+
+    def test_global_directory_that_no_longer_exists_is_not_offered(
+        self, hub: Path, project_dir: Path, global_config_path: Path
+    ) -> None:
+        """グローバル設定のディレクトリが無くなっていれば、未設定として扱う。"""
+        write_global_config(global_config_path, hub / "missing", [])
+
+        assert ProjectConfig(project_dir).get_global_templates_source() is None
+
+    def test_unreadable_global_config_is_ignored_with_a_warning(
+        self, project_dir: Path, global_config_path: Path
+    ) -> None:
+        """YAML として読めないグローバル設定は、失敗させずに警告して無視する。"""
+        write_files(
+            global_config_path.parent, {global_config_path.name: "key: [unclosed\n"}
         )
-        mock_project_config.config_path = temp_project_dir / "dotconfig-hub.yaml"
 
-        with patch("dotconfig_hub.cli.Path.cwd", return_value=temp_project_dir):
-            with patch(
-                "dotconfig_hub.cli.ProjectConfig", return_value=mock_project_config
-            ):
-                result = runner.invoke(
-                    setup, ["--templates-dir", str(temp_templates_dir)]
-                )
+        with pytest.warns(UserWarning, match="Error loading global config"):
+            config = ProjectConfig(project_dir)
 
-        assert result.exit_code == 0
-        assert "Setup cancelled" in result.output
-        mock_confirm.assert_called_once()
-        # Should NOT call set_templates_source or save_config when cancelled
-        mock_project_config.set_templates_source.assert_not_called()
-        mock_project_config.save_config.assert_not_called()
+        assert config.get_global_templates_source() is None
